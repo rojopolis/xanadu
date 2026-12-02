@@ -5,6 +5,9 @@
 #     prototype/image/build.sh
 #
 # Settings (environment):
+#   VERSION             semantic version baked into the image and bundle (CI passes the tag,
+#                       v1.2.3 -> 1.2.3). Local builds default to 0.0.0-dev.<timestamp>, which
+#                       every real release supersedes.
 #   XANADU_UPDATE_REPO  GitHub owner/repo whose releases the appliance updates from
 #                       (default rojopolis/xanadu; empty disables update checks)
 #   RESUME=1            reuse the previous build's base stages (0-2), rerun only the xanadu stage
@@ -25,7 +28,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PROTO="$(dirname "$HERE")"
 WORK="${WORK:-$HOME/image/work}"
 PIGEN_REF=ac7da68984dee90bee0e581a3dd2af067ec824bd    # pi-gen arm64 branch, 2026-11-30
-VERSION="${VERSION:-$(date -u +%Y.%m.%d.%H%M)}"       # sortable: the updater compares as text
+VERSION="${VERSION:-0.0.0-dev.$(date -u +%Y%m%d%H%M)}"
 REPO="${XANADU_UPDATE_REPO-rojopolis/xanadu}"
 
 keys="$HERE/secrets/authorized_keys"
@@ -39,7 +42,11 @@ if [ ! -f "$signing/key.pem" ]; then
   echo "created update signing key in $signing (back it up)"
 fi
 
-sudo apt-get install -y -q rauc squashfs-tools gdisk dosfstools e2fsprogs >/dev/null
+# pi-gen's dependencies plus the A/B image and bundle tools.
+sudo apt-get update -q >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q quilt parted qemu-user-binfmt debootstrap \
+  zerofree zip dosfstools e2fsprogs libcap2-bin rsync xz-utils curl xxd file git kmod bc gpg pigz \
+  arch-test debian-archive-keyring rauc squashfs-tools gdisk >/dev/null
 
 mkdir -p "$WORK"
 cd "$WORK"

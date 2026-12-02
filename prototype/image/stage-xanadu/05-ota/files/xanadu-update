@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Install the latest Xanadu release from GitHub when nothing is playing.
 
-Reads REPO=<owner>/<name> from /etc/xanadu/update.conf (or /data/update.conf, which
-wins, so a device can be pointed elsewhere without a rebuild). If the latest release
-has a newer version than /etc/xanadu-release and carries a .raucb bundle, the bundle
-is downloaded to RAM, installed into the inactive slot by RAUC, and the Pi reboots
-into it with tryboot. xanadu-health commits the new slot or rolls back.
+Settings come from /data/update.conf, then /etc/xanadu/update.conf (the data partition
+wins, so a device can be repointed without a rebuild):
+    REPO=<owner>/<name>      GitHub repo whose releases to follow (empty: no updates)
+    CHANNEL=stable           stable releases only, or "prerelease" to include tags
+                             like v1.3.0-rc.1
+If the newest release is a higher version than /etc/xanadu-release and carries a
+.raucb bundle, the bundle is downloaded to RAM, installed into the inactive slot by
+RAUC, and the Pi reboots into it with tryboot. xanadu-health commits the new slot or
+rolls back.
 """
 
 import json
@@ -33,16 +37,32 @@ def setting(key, *paths):
     return None
 
 
-def latest_release(repo):
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
+def version_key(v):
+    """Semantic-version ordering: 1.10.0 > 1.9.2 > 1.9.2-rc.2 > 1.9.2-rc.1 > 0.0.0-dev.*"""
+    core, _, pre = v.lstrip("v").partition("-")
+    nums = tuple(int(n) if n.isdigit() else 0 for n in core.split("."))
+    nums = (nums + (0, 0, 0))[:3]
+    if not pre:
+        return nums, 1, ()
+    return nums, 0, tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split("."))
+
+
+def newest_release(repo, prereleases):
+    """(version, bundle URL) of the newest release with a bundle, or (None, None)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30",
                                  headers={"Accept": "application/vnd.github+json",
                                           "User-Agent": "xanadu-update"})
     with urllib.request.urlopen(req, timeout=30) as r:
-        rel = json.load(r)
-    bundles = [a for a in rel.get("assets", []) if a["name"].endswith(".raucb")]
-    if not bundles:
-        return None, None
-    return rel["tag_name"].lstrip("v"), bundles[0]["browser_download_url"]
+        releases = json.load(r)
+    best = (None, None)
+    for rel in releases:
+        if rel.get("draft") or (rel.get("prerelease") and not prereleases):
+            continue
+        bundles = [a for a in rel.get("assets", []) if a["name"].endswith(".raucb")]
+        version = rel["tag_name"].lstrip("v")
+        if bundles and (best[0] is None or version_key(version) > version_key(best[0])):
+            best = (version, bundles[0]["browser_download_url"])
+    return best
 
 
 def playing():
@@ -69,7 +89,8 @@ def wait_idle():
 
 
 def main():
-    repo = setting("REPO", "/data/update.conf", "/etc/xanadu/update.conf")
+    conf = ("/data/update.conf", "/etc/xanadu/update.conf")
+    repo = setting("REPO", *conf)
     if not repo:
         print("no REPO configured; updates disabled")
         return 0
@@ -81,8 +102,8 @@ def main():
         return 0
 
     have = setting("VERSION", "/etc/xanadu-release") or "0"
-    want, url = latest_release(repo)
-    if not want or want <= have:          # versions are sortable timestamps
+    want, url = newest_release(repo, setting("CHANNEL", *conf) == "prerelease")
+    if not want or version_key(want) <= version_key(have):
         print(f"up to date ({have})")
         return 0
     print(f"update available: {have} -> {want}")

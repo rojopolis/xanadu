@@ -14,7 +14,8 @@ set -euo pipefail
 src=$1 out=$2 version=$3 key=$4 cert=$5
 BOOT_MB=512 ROOT_MB=3072 DATA_MB=256 AUTOBOOT_MB=64
 
-work=$(mktemp -d)
+mkdir -p "$out"
+work=$(mktemp -d -p "$out" .finish.XXXXXX)        # on disk: /tmp may be a small tmpfs
 loops=()
 cleanup() {
   umount "$work/mnt" 2>/dev/null || true
@@ -22,7 +23,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work/mnt" "$work/bundle" "$out"
+mkdir -p "$work/mnt" "$work/bundle"
 
 # Slot images from the pi-gen partitions.
 dev=$(losetup -rfP --show "$src"); loops+=("$dev")

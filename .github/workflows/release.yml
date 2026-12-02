@@ -1,0 +1,118 @@
+# Build the Xanadu appliance and publish it as a GitHub release.
+#
+# Tag scheme (semantic versioning):
+#   v1.2.0        stable release; appliances on the default channel update to it
+#   v1.2.1        fixes bump the patch number, features the minor, incompatible changes the major
+#   v1.3.0-rc.1   pre-release, published as a GitHub pre-release; only appliances with
+#                 CHANNEL=prerelease in /data/update.conf install it
+# Push a tag to release:  git tag v1.2.0 && git push origin v1.2.0
+# Run the workflow by hand to test a build without releasing; the files are kept as an
+# artifact for a week.
+#
+# Each release carries the flashable SD image (xanadu-<version>.img.xz), the OTA bundle
+# (xanadu-<version>.raucb) and SHA256SUMS.
+#
+# Repo secrets:
+#   RAUC_KEY_PEM, RAUC_CERT_PEM   update signing key and certificate (required). Appliances
+#                                 only accept bundles signed by the certificate in their image.
+#   AUTHORIZED_KEYS               optional SSH public keys baked into the image. Releases are
+#                                 public, so leave this unset unless you want SSH on every
+#                                 device flashed from them.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          df -h /
+
+      - name: Version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          case "$version" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+      - name: Secrets
+        env:
+          RAUC_KEY_PEM: ${{ secrets.RAUC_KEY_PEM }}
+          RAUC_CERT_PEM: ${{ secrets.RAUC_CERT_PEM }}
+          AUTHORIZED_KEYS: ${{ secrets.AUTHORIZED_KEYS }}
+        run: |
+          if [ -z "$RAUC_KEY_PEM" ] || [ -z "$RAUC_CERT_PEM" ]; then
+            echo "::error::RAUC_KEY_PEM and RAUC_CERT_PEM secrets are required to sign updates"
+            exit 1
+          fi
+          dir=prototype/image/secrets
+          install -d -m 700 "$dir/rauc"
+          printf '%s\n' "$RAUC_KEY_PEM" > "$dir/rauc/key.pem"
+          printf '%s\n' "$RAUC_CERT_PEM" > "$dir/rauc/cert.pem"
+          chmod 600 "$dir/rauc/key.pem"
+          if [ -n "$AUTHORIZED_KEYS" ]; then printf '%s\n' "$AUTHORIZED_KEYS" > "$dir/authorized_keys"; fi
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          XANADU_UPDATE_REPO: ${{ github.repository }}
+          WORK: ${{ runner.temp }}/work
+        run: prototype/image/build.sh
+
+      - name: Remove signing key
+        if: always()
+        run: rm -rf prototype/image/secrets
+
+      - name: Checksums
+        working-directory: ${{ runner.temp }}/work/deploy
+        run: |
+          sha256sum xanadu-*.img.xz xanadu-*.raucb > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        working-directory: ${{ runner.temp }}/work/deploy
+        run: |
+          flags=(--title "Xanadu $VERSION" --generate-notes)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+            "xanadu-$VERSION.img.xz" "xanadu-$VERSION.raucb" SHA256SUMS
+
+      - name: Keep test build
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xanadu-${{ steps.version.outputs.version }}
+          path: |
+            ${{ runner.temp }}/work/deploy/xanadu-*.img.xz
+            ${{ runner.temp }}/work/deploy/xanadu-*.raucb
+            ${{ runner.temp }}/work/deploy/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
