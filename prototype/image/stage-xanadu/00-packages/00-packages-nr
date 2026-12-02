@@ -3,4 +3,5 @@ bluez bluez-tools
 avahi-daemon
 python3-pygame python3-moderngl python3-opencv python3-numpy python3-dbus python3-pil python3-venv
 libhidapi-libusb0 fonts-dejavu-core
+libgles2
 libfdk-aac2
