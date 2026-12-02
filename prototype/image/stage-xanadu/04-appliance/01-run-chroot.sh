@@ -35,3 +35,5 @@ update-initramfs -u -k all
 sed -i 's/^/boot=overlay /' /boot/firmware/cmdline.txt
 # The boot partition isn't mounted at all: each A/B slot has its own, and RAUC writes it whole.
 sed -i -E '\#\s/boot/firmware\s#d' /etc/fstab
+# Nor is root listed: it's an overlay set up by the initramfs, and its partition differs per slot.
+sed -i -E '\#^\S+\s+/\s#d' /etc/fstab

@@ -6,13 +6,13 @@
 #   1 autoboot  64 MiB  FAT   autoboot.txt: which boot slot the firmware starts (tryboot A/B)
 #   2 bootA    512 MiB  FAT   kernel, firmware, cmdline (root=PARTLABEL=rootA)
 #   3 bootB    512 MiB  FAT   empty until the first update
-#   4 rootA      3 GiB  ext4  read-only root (RAM overlay)
-#   5 rootB      3 GiB  ext4  empty until the first update
+#   4 rootA      4 GiB  ext4  read-only root (RAM overlay)
+#   5 rootB      4 GiB  ext4  empty until the first update
 #   6 data     256 MiB  ext4  XANADUDATA: pairings, audio state, RAUC status
 set -euo pipefail
 
 src=$1 out=$2 version=$3 key=$4 cert=$5
-BOOT_MB=512 ROOT_MB=3072 DATA_MB=256 AUTOBOOT_MB=64
+BOOT_MB=512 ROOT_MB=4096 DATA_MB=256 AUTOBOOT_MB=64
 
 mkdir -p "$out"
 work=$(mktemp -d -p "$out" .finish.XXXXXX)        # on disk: /tmp may be a small tmpfs

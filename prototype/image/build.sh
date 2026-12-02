@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the Xanadu appliance with pi-gen (Raspberry Pi OS Lite, trixie, arm64): an A/B SD-card
-# image plus a signed RAUC bundle for over-the-air updates.
+# image (16 GB card or larger) plus a signed RAUC bundle for over-the-air updates.
 # Run on an arm64 Debian/Ubuntu host with sudo (e.g. the prototype Pi itself):
 #     prototype/image/build.sh
 #
