@@ -1,0 +1,13 @@
+[Unit]
+Description=Xanadu oscilloscope visualizer
+PartOf=graphical-session.target
+After=graphical-session.target pipewire-pulse.service
+
+[Service]
+Environment=SDL_VIDEODRIVER=wayland
+ExecStart=/usr/bin/python3 %h/xanadu/scope/scope.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

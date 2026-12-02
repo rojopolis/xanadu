@@ -1,0 +1,11 @@
+[Unit]
+Description=Xanadu Stream Deck controls
+After=pipewire-pulse.service xanadu-airplay.service
+
+[Service]
+ExecStart=/opt/xanadu/deck-venv/bin/python %h/xanadu/deck/deck.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Xanadu AI ambient music (Stable Audio Open Small)
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+WorkingDirectory=%h/xanadu/ai
+# Output level 0-1; the sink is at 100%, so ~0.3 is a medium listening level.
+Environment=XANADU_AMBIENT_GAIN=0.3
+ExecStart=/opt/xanadu/ai-venv/bin/python %h/xanadu/ai/ambient.py --gain ${XANADU_AMBIENT_GAIN}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Xanadu AirPlay receiver (shairport-sync)
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=/usr/local/bin/shairport-sync -c %h/xanadu/airplay/shairport-sync.conf
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
