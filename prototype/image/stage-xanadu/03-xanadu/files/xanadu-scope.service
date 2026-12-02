@@ -5,10 +5,10 @@ After=pipewire-pulse.service
 StartLimitIntervalSec=0
 
 [Service]
-# Straight to the display through KMS/DRM; no compositor, so the scope rotates the
-# upside-down panel itself.
+# Straight to the display through KMS/DRM, no compositor. SDL applies the kernel's
+# panel_orientation (video=HDMI-A-1:panel_orientation=upside_down in cmdline.txt).
 Environment=SDL_VIDEODRIVER=kmsdrm
-ExecStart=/usr/bin/python3 /opt/xanadu/app/scope.py --rotate180
+ExecStart=/usr/bin/python3 /opt/xanadu/app/scope.py
 Restart=always
 RestartSec=2
 
