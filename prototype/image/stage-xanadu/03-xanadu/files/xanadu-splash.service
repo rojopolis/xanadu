@@ -1,0 +1,12 @@
+[Unit]
+Description=Xanadu boot splash
+DefaultDependencies=no
+After=systemd-udev-trigger.service
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/xanadu/xanadu-splash
+
+[Install]
+WantedBy=sysinit.target

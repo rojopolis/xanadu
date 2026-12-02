@@ -25,3 +25,13 @@ systemctl --global enable xanadu-airplay.service xanadu-scope.service xanadu-dec
 install -d /var/lib/systemd/linger
 touch /var/lib/systemd/linger/xanadu
 install -d -o xanadu -g xanadu /home/xanadu/.local /home/xanadu/.local/state
+
+# Boot splash, pre-converted to the framebuffer's format (1920x515 RGB565).
+python3 - <<'PY'
+import numpy as np
+from PIL import Image
+im = Image.open("/opt/xanadu/splash.png").convert("RGB")
+a = np.asarray(im, dtype=np.uint16)
+((a[..., 0] >> 3) << 11 | (a[..., 1] >> 2) << 5 | (a[..., 2] >> 3)).astype("<u2").tofile("/opt/xanadu/splash.rgb565")
+PY
+systemctl enable xanadu-splash

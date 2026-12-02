@@ -1,0 +1,7 @@
+#!/bin/sh
+# Boot splash: the scope's idle frame on the console framebuffer, shown until the
+# scope takes over the display a few seconds later.
+for _ in $(seq 50); do [ -w /dev/fb0 ] && break; sleep 0.1; done
+fb=/sys/class/graphics/fb0
+[ "$(cat $fb/virtual_size 2>/dev/null)" = 1920,515 ] && [ "$(cat $fb/bits_per_pixel)" = 16 ] || exit 0
+cat /opt/xanadu/splash.rgb565 > /dev/fb0
