@@ -1,0 +1,60 @@
+#!/bin/sh -e
+# RAUC custom bootloader backend for the Pi 5 tryboot A/B scheme.
+#
+# The firmware reads autoboot.txt from the first FAT partition ("autoboot"):
+#     [all]      boot_partition=<committed slot>
+#     [tryboot]  boot_partition=<slot to try>
+# A `reboot "0 tryboot"` boots the [tryboot] partition once; any later reboot
+# (including a watchdog reset after a hang) goes back to the committed slot.
+# Marking the tried slot good commits it. Slot A = partition 2, B = 3.
+
+STATE=/data/rauc
+AUTOBOOT=/dev/disk/by-partlabel/autoboot
+MNT=/run/xanadu-autoboot
+mkdir -p "$STATE"
+
+part() { [ "$1" = A ] && echo 2 || echo 3; }
+other() { [ "$1" = A ] && echo B || echo A; }
+current() { tr ' ' '\n' < /proc/cmdline | sed -n 's/^rauc\.slot=//p'; }
+trying() {  # booted with "0 tryboot"
+	f=/proc/device-tree/chosen/bootloader/tryboot
+	[ -e "$f" ] && [ "$(od -An -tu4 --endian=big "$f" | tr -d ' ')" = 1 ]
+}
+committed() {
+	mkdir -p "$MNT"; mount -o ro "$AUTOBOOT" "$MNT"
+	p=$(awk '/^\[/{s=$0} s=="[all]" && /^boot_partition=/{sub(/.*=/,""); print; exit}' "$MNT/autoboot.txt")
+	umount "$MNT"
+	[ "$p" = 3 ] && echo B || echo A
+}
+write_autoboot() {  # write_autoboot <committed> <try>
+	mkdir -p "$MNT"; mount "$AUTOBOOT" "$MNT"
+	printf '[all]\ntryboot_a_b=1\nboot_partition=%s\n[tryboot]\nboot_partition=%s\n' \
+		"$(part "$1")" "$(part "$2")" > "$MNT/autoboot.txt.new"
+	mv "$MNT/autoboot.txt.new" "$MNT/autoboot.txt"
+	sync; umount "$MNT"
+}
+
+case "$1" in
+get-current)
+	current ;;
+get-primary)
+	if [ -s "$STATE/pending" ]; then cat "$STATE/pending"; else committed; fi ;;
+set-primary)
+	c=$(committed)
+	if [ "$2" = "$c" ]; then rm -f "$STATE/pending"; write_autoboot "$c" "$(other "$c")"
+	else write_autoboot "$c" "$2"; echo "$2" > "$STATE/pending"; fi ;;
+get-state)
+	if [ -e "$STATE/bad-$2" ]; then echo bad; else echo good; fi ;;
+set-state)
+	if [ "$3" = good ]; then
+		rm -f "$STATE/bad-$2"
+		if trying && [ "$2" = "$(current)" ]; then write_autoboot "$2" "$(other "$2")"; rm -f "$STATE/pending"; fi
+	else
+		touch "$STATE/bad-$2"
+		if [ "$(cat "$STATE/pending" 2>/dev/null)" = "$2" ]; then
+			rm -f "$STATE/pending"; c=$(committed); write_autoboot "$c" "$(other "$c")"
+		fi
+	fi ;;
+*)
+	echo "unknown command: $1" >&2; exit 1 ;;
+esac

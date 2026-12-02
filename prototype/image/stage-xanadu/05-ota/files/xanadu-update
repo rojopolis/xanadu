@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Install the latest Xanadu release from GitHub when nothing is playing.
+
+Reads REPO=<owner>/<name> from /etc/xanadu/update.conf (or /data/update.conf, which
+wins, so a device can be pointed elsewhere without a rebuild). If the latest release
+has a newer version than /etc/xanadu-release and carries a .raucb bundle, the bundle
+is downloaded to RAM, installed into the inactive slot by RAUC, and the Pi reboots
+into it with tryboot. xanadu-health commits the new slot or rolls back.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+IDLE_FOR = 5 * 60          # seconds of silence required before installing or rebooting
+POLL = 30
+TMP = "/run/xanadu-update"
+
+
+def setting(key, *paths):
+    """First KEY=value found in the given files."""
+    for path in paths:
+        try:
+            for line in open(path):
+                k, _, v = line.strip().partition("=")
+                if k == key and v:
+                    return v
+        except OSError:
+            pass
+    return None
+
+
+def latest_release(repo):
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": "xanadu-update"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        rel = json.load(r)
+    bundles = [a for a in rel.get("assets", []) if a["name"].endswith(".raucb")]
+    if not bundles:
+        return None, None
+    return rel["tag_name"].lstrip("v"), bundles[0]["browser_download_url"]
+
+
+def playing():
+    """True if any audio stream is running (AirPlay or Bluetooth playback)."""
+    out = subprocess.run(["runuser", "-u", "xanadu", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000",
+                          "pactl", "-f", "json", "list", "sink-inputs"],
+                         capture_output=True, text=True).stdout
+    try:
+        return any(not s.get("corked", True) for s in json.loads(out or "[]"))
+    except json.JSONDecodeError:
+        return True        # can't tell: assume busy
+
+
+def wait_idle():
+    quiet_since = None
+    while True:
+        if playing():
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since >= IDLE_FOR:
+            return
+        time.sleep(POLL)
+
+
+def main():
+    repo = setting("REPO", "/data/update.conf", "/etc/xanadu/update.conf")
+    if not repo:
+        print("no REPO configured; updates disabled")
+        return 0
+    if subprocess.run(["rauc", "status", "--output-format=json"], capture_output=True).returncode:
+        print("rauc is not ready")
+        return 1
+    if os.path.exists("/data/rauc/pending"):
+        print("an update is already waiting for its trial boot")
+        return 0
+
+    have = setting("VERSION", "/etc/xanadu-release") or "0"
+    want, url = latest_release(repo)
+    if not want or want <= have:          # versions are sortable timestamps
+        print(f"up to date ({have})")
+        return 0
+    print(f"update available: {have} -> {want}")
+
+    wait_idle()
+    os.makedirs(TMP, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=1536m", "tmpfs", TMP], check=True)
+    try:
+        bundle = os.path.join(TMP, "update.raucb")
+        print(f"downloading {url}")
+        urllib.request.urlretrieve(url, bundle)
+        subprocess.run(["rauc", "install", bundle], check=True)
+    finally:
+        subprocess.run(["umount", TMP])
+
+    wait_idle()
+    print("rebooting into the new version (trial boot)")
+    subprocess.run(["systemctl", "reboot", "--reboot-argument=0 tryboot"], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

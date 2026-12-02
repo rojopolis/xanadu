@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Xanadu updates daily
+
+[Timer]
+OnBootSec=15min
+OnCalendar=daily
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

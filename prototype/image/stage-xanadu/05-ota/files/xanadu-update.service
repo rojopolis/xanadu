@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for and install Xanadu updates
+After=network-online.target rauc.service xanadu-health.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/xanadu/xanadu-update

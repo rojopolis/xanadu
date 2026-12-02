@@ -529,6 +529,7 @@ uniform vec2 res;
 uniform vec4 panels[3];               // L scope, vector display, R scope
 uniform float glowGain[3];
 uniform float curvature, time;
+uniform float rotate180;              // 1 = panel mounted upside down and nothing else rotates it
 uniform vec3 tint, bg;
 in vec2 uv;
 out vec4 o;
@@ -546,7 +547,8 @@ vec3 rim(float sd, vec2 c) {
 }
 
 void main() {
-    vec2 px = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+    vec2 px = rotate180 > 0.5 ? vec2(res.x - gl_FragCoord.x, gl_FragCoord.y)
+                              : vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
     float grain = hash(px + fract(time * 7.13) * 91.7) - 0.5;
     vec3 col = bg + tint * texture(bloom8, uvOf(px)).r * 0.12;    // glow spilling onto the bezel
 
@@ -703,7 +705,8 @@ class Renderer:
         set_uniforms(self.p_comp, phos=0, bloom4=1, bloom8=2, overlay=3, art=4, marquee=5, mqEdge=float(MARQUEE_EDGE),
                      res=(float(W), float(H)), panels=[tuple(map(float, p)) for p in tubes],
                      glowGain=[1.0, args.vector_glow, 1.0],
-                     curvature=args.curvature, tint=tint, bg=tuple(c / 255 for c in BG))
+                     curvature=args.curvature, tint=tint, bg=tuple(c / 255 for c in BG),
+                     rotate180=1.0 if args.rotate180 else 0.0)
 
     def _texture(self, surf, repeat=False):
         t = self.ctx.texture(surf.get_size(), 4, pygame.image.tobytes(surf, "RGBA", True))
@@ -866,6 +869,8 @@ def main():
     ap.add_argument("--metadata", default="/tmp/xanadu-metadata",
                     help="shairport-sync metadata pipe (for album art)")
     ap.add_argument("--windowed", action="store_true")
+    ap.add_argument("--rotate180", action="store_true",
+                    help="draw upside down (for SDL_VIDEODRIVER=kmsdrm, which ignores panel_orientation)")
     ap.add_argument("--demo", action="store_true", help="draw a synthetic signal instead of capturing")
     ap.add_argument("--art", help="show this image as the album art (testing)")
     ap.add_argument("--title", help="with --art, the track title to show (testing)")

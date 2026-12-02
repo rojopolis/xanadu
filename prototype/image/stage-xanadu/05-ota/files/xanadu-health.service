@@ -1,0 +1,11 @@
+[Unit]
+Description=Commit or roll back a trial boot after an update
+After=multi-user.target user@1000.service rauc.service
+Wants=user@1000.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/xanadu/xanadu-health
+
+[Install]
+WantedBy=multi-user.target

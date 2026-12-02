@@ -1,0 +1,34 @@
+#!/bin/sh
+# Runs once per boot. After an update's trial boot, commit it if the receiver came up,
+# otherwise mark it bad and reboot into the previous version.
+backend=/usr/local/lib/xanadu/rauc-tryboot
+f=/proc/device-tree/chosen/bootloader/tryboot
+trying=0
+[ -e "$f" ] && [ "$(od -An -tu4 --endian=big "$f" | tr -d ' ')" = 1 ] && trying=1
+current=$($backend get-current)
+
+if [ "$trying" = 0 ]; then
+	pending=$(cat /data/rauc/pending 2>/dev/null)
+	if [ -n "$pending" ] && [ "$pending" != "$current" ]; then
+		echo "trial boot of slot $pending did not complete; marking it bad"
+		rauc status mark-bad other
+	fi
+	rauc status mark-good
+	exit 0
+fi
+
+healthy() {
+	systemctl is-active -q nqptp avahi-daemon bluetooth &&
+	systemctl --user -M xanadu@ is-active -q pipewire wireplumber xanadu-airplay
+}
+for _ in $(seq 36); do                  # up to 3 minutes
+	if healthy; then
+		echo "slot $current is healthy; committing"
+		rauc status mark-good
+		exit 0
+	fi
+	sleep 5
+done
+echo "slot $current failed its health check; rolling back"
+rauc status mark-bad
+systemctl reboot

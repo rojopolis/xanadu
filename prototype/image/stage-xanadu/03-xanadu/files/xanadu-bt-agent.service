@@ -1,0 +1,15 @@
+[Unit]
+Description=Xanadu Bluetooth pairing agent (auto-accept, no PIN)
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStartPre=/usr/bin/bluetoothctl system-alias Xanadu
+ExecStartPre=/usr/bin/bluetoothctl pairable on
+ExecStartPre=/usr/bin/bluetoothctl discoverable on
+ExecStart=/usr/bin/bt-agent --capability=NoInputNoOutput
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=bluetooth.target

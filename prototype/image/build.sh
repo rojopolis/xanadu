@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Build the Xanadu appliance with pi-gen (Raspberry Pi OS Lite, trixie, arm64): an A/B SD-card
+# image plus a signed RAUC bundle for over-the-air updates.
+# Run on an arm64 Debian/Ubuntu host with sudo (e.g. the prototype Pi itself):
+#     prototype/image/build.sh
+#
+# Settings (environment):
+#   XANADU_UPDATE_REPO  GitHub owner/repo whose releases the appliance updates from
+#                       (default rojopolis/xanadu; empty disables update checks)
+#   RESUME=1            reuse the previous build's base stages (0-2), rerun only the xanadu stage
+#   WORK                build directory (default ~/image/work)
+#
+# Secrets (prototype/image/secrets/, gitignored):
+#   authorized_keys     optional SSH public keys for the "xanadu" user; without it SSH is off
+#   rauc/key.pem, rauc/cert.pem
+#                       update signing key and certificate, created on the first build.
+#                       Devices only accept bundles signed by the cert baked into them, so
+#                       keep these: losing them means reflashing every card.
+#
+# Networking is wired Ethernet (DHCP); no WiFi is configured, so the image works anywhere.
+# Output: $WORK/deploy/xanadu-<version>.img.xz and xanadu-<version>.raucb
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PROTO="$(dirname "$HERE")"
+WORK="${WORK:-$HOME/image/work}"
+PIGEN_REF=ac7da68984dee90bee0e581a3dd2af067ec824bd    # pi-gen arm64 branch, 2026-11-30
+VERSION="${VERSION:-$(date -u +%Y.%m.%d.%H%M)}"       # sortable: the updater compares as text
+REPO="${XANADU_UPDATE_REPO-rojopolis/xanadu}"
+
+keys="$HERE/secrets/authorized_keys"
+if [ -s "$keys" ]; then ssh=1; else ssh=0; keys=/dev/null; fi
+
+signing="$HERE/secrets/rauc"
+if [ ! -f "$signing/key.pem" ]; then
+  mkdir -p "$signing" && chmod 700 "$signing"
+  openssl req -x509 -newkey rsa:4096 -nodes -days 36500 -subj "/CN=Xanadu update signing" \
+    -keyout "$signing/key.pem" -out "$signing/cert.pem" 2>/dev/null
+  echo "created update signing key in $signing (back it up)"
+fi
+
+sudo apt-get install -y -q rauc squashfs-tools gdisk dosfstools e2fsprogs >/dev/null
+
+mkdir -p "$WORK"
+cd "$WORK"
+if [ "${RESUME:-0}" = 1 ] && [ -d pi-gen/work ]; then
+  touch pi-gen/stage0/SKIP pi-gen/stage1/SKIP pi-gen/stage2/SKIP
+  sudo rm -rf pi-gen/stage-xanadu pi-gen/work/xanadu/stage-xanadu pi-gen/deploy
+else
+  [ -d pi-gen ] && sudo rm -rf pi-gen
+  git clone -q -b arm64 https://github.com/RPi-Distro/pi-gen.git
+  git -C pi-gen checkout -q "$PIGEN_REF"
+  rm pi-gen/stage2/EXPORT_IMAGE        # only the xanadu stage produces an image
+fi
+
+cp -r "$HERE/stage-xanadu" pi-gen/
+files=pi-gen/stage-xanadu/03-xanadu/files
+mkdir -p "$files/app"
+cp "$PROTO/scope/scope.py" "$PROTO/deck/deck.py" "$PROTO/airplay/shairport-sync.conf" "$files/app/"
+cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem
+
+cat > pi-gen/config <<EOF
+IMG_NAME=xanadu
+RELEASE=trixie
+DEPLOY_COMPRESSION=none
+TARGET_HOSTNAME=xanadu
+FIRST_USER_NAME=xanadu
+FIRST_USER_PASS=$(openssl rand -hex 24)
+DISABLE_FIRST_BOOT_USER_RENAME=1
+ENABLE_SSH=$ssh
+PUBKEY_ONLY_SSH=1
+PUBKEY_SSH_FIRST_USER="$(cat "$keys")"
+PASSWORDLESS_SUDO=1
+ENABLE_CLOUD_INIT=0
+LOCALE_DEFAULT=en_US.UTF-8
+KEYBOARD_KEYMAP=us
+KEYBOARD_LAYOUT="English (US)"
+TIMEZONE_DEFAULT=America/Los_Angeles
+WPA_COUNTRY=US
+STAGE_LIST="stage0 stage1 stage2 stage-xanadu"
+export XANADU_VERSION="$VERSION"
+export XANADU_UPDATE_REPO="$REPO"
+EOF
+
+cd pi-gen
+sudo nice -n 19 ionice -c3 ./build.sh -c config
+
+img=$(ls -t deploy/*xanadu*.img | head -1)
+sudo "$HERE/finish-image.sh" "$img" "$WORK/deploy" "$VERSION" "$signing/key.pem" "$signing/cert.pem"
+sudo chown -R "$(id -u):$(id -g)" "$WORK/deploy"
+xz -T0 -f "$WORK/deploy/xanadu-$VERSION.img"
+echo "built $WORK/deploy/xanadu-$VERSION.img.xz"
+echo "built $WORK/deploy/xanadu-$VERSION.raucb"

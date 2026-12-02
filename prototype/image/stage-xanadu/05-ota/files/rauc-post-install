@@ -1,0 +1,11 @@
+#!/bin/sh -e
+# RAUC post-install handler: point the freshly written boot slot at its own root slot.
+mnt=/run/xanadu-bootslot
+for i in $RAUC_TARGET_SLOTS; do
+	eval class=\$RAUC_SLOT_CLASS_$i device=\$RAUC_SLOT_DEVICE_$i
+	[ "$class" = boot ] || continue
+	slot=${device##*boot}                     # /dev/disk/by-partlabel/bootB -> B
+	mkdir -p "$mnt"; mount "$device" "$mnt"
+	sed -i -E "s/ ?rauc\.slot=[AB]//; s#root=[^ ]+#root=PARTLABEL=root$slot#; s/\$/ rauc.slot=$slot/" "$mnt/cmdline.txt"
+	sync; umount "$mnt"
+done

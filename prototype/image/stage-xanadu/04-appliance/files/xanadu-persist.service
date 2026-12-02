@@ -1,0 +1,13 @@
+[Unit]
+Description=Bind saved state from the Xanadu data partition
+After=local-fs.target
+RequiresMountsFor=/data
+Before=bluetooth.service user@1000.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/xanadu-persist
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Xanadu oscilloscope visualizer
+After=pipewire-pulse.service
+# Keep retrying until a display is connected.
+StartLimitIntervalSec=0
+
+[Service]
+# Straight to the display through KMS/DRM; no compositor, so the scope rotates the
+# upside-down panel itself.
+Environment=SDL_VIDEODRIVER=kmsdrm
+ExecStart=/usr/bin/python3 /opt/xanadu/app/scope.py --rotate180
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

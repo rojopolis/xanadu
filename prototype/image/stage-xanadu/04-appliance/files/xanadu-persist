@@ -1,0 +1,12 @@
+#!/bin/sh -e
+# Bind writable state from the data partition over the read-only root.
+mountpoint -q /data || { echo "no /data: running without saved state"; exit 0; }
+
+bind() {  # bind <dir under /data> <target> <owner> <mode>
+	mkdir -p "/data/$1" "$2"
+	chown "$3" "/data/$1"
+	chmod "$4" "/data/$1"
+	mountpoint -q "$2" || mount --bind "/data/$1" "$2"
+}
+bind bluetooth /var/lib/bluetooth root:root 700          # pairings
+bind xanadu-state /home/xanadu/.local/state xanadu:xanadu 755   # WirePlumber's saved routes/volumes
