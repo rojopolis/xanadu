@@ -188,7 +188,7 @@ class Metadata(threading.Thread):
             rgba = pygame.transform.smoothscale(rgba, (max(1, int(w * scale)), max(1, int(h * scale))))
         return rgba
 
-    def _handle(self, type_, code, data):
+    def _on_item(self, type_, code, data):
         self._dump(type_, code, data)
         if type_ == b"ssnc" and code == b"PICT":
             try:
@@ -216,7 +216,7 @@ class Metadata(threading.Thread):
                     for m in ITEM_RE.finditer(buf):
                         type_, code = bytes.fromhex(m[1].decode()), bytes.fromhex(m[2].decode())
                         data = base64.b64decode(m[4]) if m[4] else b""
-                        self._handle(type_, code, data)
+                        self._on_item(type_, code, data)
                         last = m.end()
                     buf = buf[last:]
 
