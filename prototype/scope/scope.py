@@ -42,6 +42,7 @@ VEC_POINTS = 24000       # most points in one vector-display frame
 VEC_SPACING = 1.2        # px between beam points along a stroke (at least)
 VEC_TEX_W = 2048         # points texture width
 VEC_INTRO = 2.0          # seconds to trace a new picture the first time
+UPDATE_STATUS = "/run/xanadu/update.json"   # written by the OTA updater (xanadu-update)
 ART_IN = 0.4             # a new cover fades in over this long,
 ART_HOLD = 3.0           # is shown alone until this point, then traced over and faded out
 ART_OUT = 5.0
@@ -380,6 +381,33 @@ def build_card(art, title, size, font):
                        work_px=max(w, h), thresholds=[110])
         title_strokes = [st + (0, H - strip) for st in traced]
     return card, beam_path(art_strokes, priority=title_strokes), marquee
+
+
+def update_path(logo_strokes, status, font, box):
+    """Beam path for the idle tube during an OTA update: logo, a status line, a progress bar."""
+    label = {"downloading": "DOWNLOADING", "installing": "INSTALLING",
+             "installed": "RESTARTING SOON"}.get(status.get("state"), "UPDATING")
+    text = f"{label} {status.get('version', '')}".strip()
+    traced = trace(render_text(text, font, (255, 255, 255), (0, 0, 0)), box * 0.8, box * 0.08,
+                   work_px=max(font.size(text)), thresholds=[110])
+    strokes = [st + (box * 0.1, box * 0.58) for st in traced]
+
+    x0, x1, y0, y1 = box * 0.12, box * 0.88, box * 0.72, box * 0.77
+    strokes.append(np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], dtype=np.float32))
+    fill = x0 + (x1 - x0) * min(1.0, max(0.0, float(status.get("progress", 0))))
+    if fill > x0 + 2:
+        for i, y in enumerate(np.arange(y0 + 3, y1 - 2, 3.0)):   # back-and-forth hatching
+            row = [(x0 + 2, y), (fill, y)]
+            strokes.append(np.array(row[::-1] if i % 2 else row, dtype=np.float32))
+    return beam_path([], priority=logo_strokes + strokes)
+
+
+def read_update_status(path=UPDATE_STATUS):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------- shaders
@@ -755,12 +783,13 @@ class Renderer:
         out = min(1.0, max(0.0, (t - ART_HOLD) / ART_OUT))
         return fade_in * (1.0 - out * out * (3 - 2 * out))
 
-    def set_path(self, art):
-        """Load a (points, spacing) path from beam_path(); the beam starts tracing it slowly."""
+    def set_path(self, art, intro=True):
+        """Load a (points, spacing) path from beam_path(); a new picture is traced slowly first."""
         if self.points:
             self.points.release()
             self.points = None
-        self.vec_count, self.vec_head, self.vec_period = 0, 0.0, VEC_INTRO
+        self.vec_count, self.vec_head = 0, 0.0
+        self.vec_period = VEC_INTRO if intro else self.args.vector_refresh / 1000
         if art:                        # None: nothing to trace (a scrolling title alone)
             points, self.vec_spacing = art
             self.points = self._points(points)
@@ -903,16 +932,24 @@ def main():
     # Idle picture: the name, traced like any cover.
     name = render_text("XANADU", pygame.font.SysFont("monospace", 72, bold=True), (255, 255, 255), (0, 0, 0))
     idle = beam_path(trace(name, vec_box, vec_box))
+    # During an update the logo moves up to make room for the status (see update_path()).
+    update_logo = [st + (0, vec_box * 0.2) for st in trace(name, vec_box, vec_box * 0.3)]
 
     title_font = pygame.font.SysFont("dejavusans,ubuntu,sans", 64, bold=True)
     build = lambda pict, title: build_card(pict, title, (vec_box, vec_box), title_font)
     meta = Metadata(args.metadata, "/tmp/xanadu-metadata.json", build)
     meta.start()
     art_version = -1
+    update, update_mtime, update_checked, showing_art = None, None, 0.0, False
+
+    def idle_path():
+        return update_path(update_logo, update, title_font, vec_box) if update else idle
 
     def show(art):
+        nonlocal showing_art
+        showing_art = art is not None
         if art is None:
-            renderer.set_art(None, idle)
+            renderer.set_art(None, idle_path())
         else:
             card, path, marquee = art
             renderer.set_art(card, path if path or marquee else idle, marquee)
@@ -943,6 +980,17 @@ def main():
             if version != art_version:
                 art_version = version
                 show(art)
+
+        if now - update_checked >= 0.5:                  # OTA progress, shown on the idle tube
+            update_checked = now
+            try:
+                mtime = os.stat(UPDATE_STATUS).st_mtime
+            except OSError:
+                mtime = None
+            if mtime != update_mtime:
+                update_mtime, update = mtime, read_update_status() if mtime else None
+                if not showing_art:
+                    renderer.set_path(idle_path(), intro=False)
 
         samples = source.latest(WINDOW * 3)
         windows = np.stack([triggered_window(samples[:, ch]) for ch in range(CHANNELS)], axis=1)

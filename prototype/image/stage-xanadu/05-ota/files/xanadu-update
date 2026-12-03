@@ -10,10 +10,14 @@ If the newest release is a higher version than /etc/xanadu-release and carries a
 .raucb bundle, the bundle is downloaded to RAM, installed into the inactive slot by
 RAUC, and the Pi reboots into it with tryboot. xanadu-health commits the new slot or
 rolls back.
+
+Progress goes to /run/xanadu/update.json ({"state", "version", "progress" 0-1}) for the
+scope to draw on its idle tube.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,6 +26,7 @@ import urllib.request
 IDLE_FOR = 5 * 60          # seconds of silence required before installing or rebooting
 POLL = 30
 TMP = "/run/xanadu-update"
+STATUS = "/run/xanadu/update.json"
 
 
 def setting(key, *paths):
@@ -76,6 +81,47 @@ def playing():
         return True        # can't tell: assume busy
 
 
+def report(state, version, progress):
+    os.makedirs(os.path.dirname(STATUS), mode=0o755, exist_ok=True)
+    tmp = STATUS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"state": state, "version": version, "progress": round(progress, 3)}, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def clear_report():
+    try:
+        os.remove(STATUS)
+    except FileNotFoundError:
+        pass
+
+
+def download(url, path, version):
+    """Download to path, reporting 0-50% of the update's progress."""
+    last = -1
+    def hook(blocks, block_size, total):
+        nonlocal last
+        pct = min(100, blocks * block_size * 100 // total) if total > 0 else 0
+        if pct != last:
+            last = pct
+            report("downloading", version, pct / 200)
+    urllib.request.urlretrieve(url, path, reporthook=hook)
+
+
+def install(path, version):
+    """rauc install, mapping its percentages onto 50-100% of the update's progress."""
+    proc = subprocess.Popen(["rauc", "install", path], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    for line in proc.stdout:
+        print(line, end="")
+        m = re.match(r"\s*(\d+)%", line)
+        if m:
+            report("installing", version, 0.5 + int(m[1]) / 200)
+    if proc.wait():
+        raise subprocess.CalledProcessError(proc.returncode, "rauc install")
+
+
 def wait_idle():
     quiet_since = None
     while True:
@@ -114,10 +160,14 @@ def main():
     try:
         bundle = os.path.join(TMP, "update.raucb")
         print(f"downloading {url}")
-        urllib.request.urlretrieve(url, bundle)
-        subprocess.run(["rauc", "install", bundle], check=True)
+        download(url, bundle, want)
+        install(bundle, want)
+    except BaseException:
+        clear_report()
+        raise
     finally:
         subprocess.run(["umount", TMP])
+    report("installed", want, 1.0)
 
     wait_idle()
     print("rebooting into the new version (trial boot)")
