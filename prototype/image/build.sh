@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Xanadu appliance with pi-gen (Raspberry Pi OS Lite, trixie, arm64): an A/B SD-card
 # image (16 GB card or larger) plus a signed RAUC bundle for over-the-air updates.
-# Run on an arm64 Debian/Ubuntu host with sudo (e.g. the prototype Pi itself):
+# Run on an arm64 Debian/Ubuntu host with sudo and Docker (the scope is compiled in a container):
 #     prototype/image/build.sh
 #
 # Settings (environment):
@@ -65,7 +65,8 @@ fi
 cp -r "$HERE/stage-xanadu" pi-gen/
 files=pi-gen/stage-xanadu/03-xanadu/files
 mkdir -p "$files/app"
-cp "$PROTO/scope/scope.py" "$PROTO/deck/deck.py" "$PROTO/airplay/shairport-sync.conf" "$files/app/"
+"$PROTO/scope-rs/build.sh"                  # the scope is Rust, built in a trixie container
+cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/deck/deck.py" "$PROTO/airplay/shairport-sync.conf" "$files/app/"
 cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem
 
 cat > pi-gen/config <<EOF

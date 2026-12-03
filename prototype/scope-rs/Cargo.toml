@@ -1,0 +1,26 @@
+[package]
+name = "xanadu-scope"
+version = "0.1.0"
+edition = "2021"
+description = "Phosphor oscilloscope and vector-display visualizer for Xanadu (KMS + OpenGL ES)"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+drm = "0.14"
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+glow = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+imageproc = { version = "0.25", default-features = false }
+khronos-egl = { version = "6", features = ["static"] }
+libc = "0.2"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4

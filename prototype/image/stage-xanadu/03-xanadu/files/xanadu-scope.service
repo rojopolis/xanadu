@@ -5,10 +5,9 @@ After=pipewire-pulse.service
 StartLimitIntervalSec=0
 
 [Service]
-# Straight to the display through KMS/DRM, no compositor. SDL applies the kernel's
+# Straight to the display through KMS/DRM, no compositor. Honours the kernel's
 # panel_orientation (video=HDMI-A-1:panel_orientation=upside_down in cmdline.txt).
-Environment=SDL_VIDEODRIVER=kmsdrm
-ExecStart=/usr/bin/python3 /opt/xanadu/app/scope.py
+ExecStart=/opt/xanadu/app/xanadu-scope
 Restart=always
 RestartSec=2
 
