@@ -242,3 +242,28 @@ pub fn beam_path(strokes: Vec<Stroke>, priority: Vec<Stroke>) -> Option<Path> {
     }
     Some(Path { points, spacing })
 }
+
+/// Join strokes into a beam path in the order given (for drawings that change every
+/// frame, where reordering would make the beam's sweep jump about), resampled evenly
+/// to fit the point budget.
+pub fn ordered_path(strokes: &[Stroke]) -> Option<Path> {
+    let total: f32 = strokes.iter().map(|s| length(s)).sum();
+    let spacing = VEC_SPACING.max(total / VEC_POINTS as f32);
+    let mut points = Vec::new();
+    for s in strokes.iter().filter(|s| !s.is_empty()) {
+        points.push(s[0]); // dwell where the beam lands
+        let mut carry = 0.0;
+        for w in s.windows(2) {
+            let d = dist(w[0], w[1]);
+            let mut u = carry;
+            while u < d {
+                let f = u / d;
+                points.push([w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f]);
+                u += spacing;
+            }
+            carry = u - d;
+        }
+        points.push(s[s.len() - 1]);
+    }
+    (!points.is_empty()).then_some(Path { points, spacing })
+}

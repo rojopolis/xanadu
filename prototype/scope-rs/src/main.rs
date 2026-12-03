@@ -9,9 +9,11 @@
 
 mod audio;
 mod card;
+mod clock;
 mod display;
 mod gfx;
 mod idle;
+mod mandala;
 mod meta;
 mod scopes;
 mod text;
@@ -26,6 +28,8 @@ use audio::{Capture, Demo, Source};
 use card::{build_card, idle_path, update_logo, update_path, Card, Fonts};
 use gfx::{Rect, Renderer, Settings};
 use idle::{Effect, Idle, Timing};
+use clock::Clock;
+use mandala::Mandala;
 use scopes::{Mode, Scopes, HISTORY};
 use trace::Path;
 
@@ -117,6 +121,17 @@ struct Args {
     /// instead of taking turns
     #[arg(long)]
     idle_effect: Option<String>,
+    /// screen saver while the picture is gone: mandala, clock, all (taking turns each dark
+    /// spell), or none (dark)
+    #[arg(long, default_value = "all")]
+    screen_saver: String,
+    /// clock screen saver: start each clock heading into a corner (to see it explode)
+    #[arg(long)]
+    clock_corner: bool,
+    /// mandala screen saver: always draw this kind (0 Flower of Life, 1 Sri Yantra,
+    /// 2 Metatron's Cube, 3 phyllotaxis, 4 Islamic rosette, 5 pentagrams) (testing)
+    #[arg(long)]
+    mandala_kind: Option<u32>,
 }
 
 fn read_status(path: &str) -> Option<serde_json::Value> {
@@ -215,6 +230,17 @@ fn run(args: Args) -> Result<(), String> {
     };
     let timing = Timing { after: args.idle_after, dark: args.idle_dark, hold: args.idle_hold };
     let mut saver = Idle::new(timing, only, clock());
+    let savers: &[&str] = match args.screen_saver.as_str() {
+        "all" => &["mandala", "clock"],
+        "mandala" => &["mandala"],
+        "clock" => &["clock"],
+        "none" => &[],
+        other => return Err(format!("unknown screen saver {other}")),
+    };
+    let mut spell = 0usize; // dark spells so far, to take turns
+    let mut mandala: Option<(u64, Mandala)> = None; // (which one, design)
+    let mut clock_saver: Option<Clock> = None;
+    let mut seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_secs());
 
     let mut art_version = 0;
     let (mut frames, mut last) = (0u64, clock());
@@ -271,6 +297,58 @@ fn run(args: Args) -> Result<(), String> {
         let peak = samples[samples.len() - 4096..].iter().flatten().fold(0f32, |m, s| m.max(s.abs()));
         let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some());
         renderer.set_idle(effect, progress);
+        let showing = mandala.is_some() || clock_saver.is_some();
+        match saver.dark_time().filter(|_| !savers.is_empty()) {
+            Some(t) if savers[spell % savers.len()] == "clock" => {
+                let mut restart = clock_saver.is_none();
+                if restart {
+                    seed += 1;
+                    let mut c = Clock::new(fonts.clone(), seed.wrapping_mul(97), vec_box);
+                    if args.clock_corner {
+                        c.aim_at_corner(vec_box, art_size, 4.0);
+                    }
+                    clock_saver = Some(c);
+                }
+                let c = clock_saver.as_mut().unwrap();
+                let path = c.path(dt, vec_box, art_size);
+                restart |= c.take_reborn();
+                if restart && args.clock_corner {
+                    c.aim_at_corner(vec_box, art_size, 4.0);
+                }
+                match c.explosion() {
+                    Some((p, centre)) => {
+                        renderer.set_saver(path.as_ref(), restart, true, clock::SKETCH, Effect::Explode, p, Some(centre))
+                    }
+                    None => {
+                        // Leave the way the logo went: dissolve over the last moments of the spell.
+                        let fade = ((t - (saver.dark_length() - mandala::FADE)) / mandala::FADE).clamp(0.0, 1.0) as f32;
+                        renderer.set_saver(path.as_ref(), restart, true, clock::SKETCH, Effect::Dissolve, fade, None);
+                    }
+                }
+            }
+            Some(t) => {
+                // A few mandalas per dark spell, each dissolving as its turn ends.
+                let count = (saver.dark_length() / 40.0).round().max(1.0);
+                let life = saver.dark_length() / count;
+                let which = (t / life) as u64;
+                let local = t - which as f64 * life;
+                let restart = mandala.as_ref().is_none_or(|m| m.0 != which);
+                if restart {
+                    seed += 1;
+                    mandala = Some((which, Mandala::new(seed, args.mandala_kind)));
+                }
+                let fade = ((local - (life - mandala::FADE)) / mandala::FADE).clamp(0.0, 1.0) as f32;
+                let path = mandala.as_ref().unwrap().1.path(local as f32, vec_box);
+                renderer.set_saver(path.as_ref(), restart, false, mandala::SKETCH, Effect::Dissolve, fade, None);
+            }
+            None if showing => {
+                mandala = None;
+                clock_saver = None;
+                spell += 1;
+                renderer.set_saver(None, false, false, 0.0, Effect::Dissolve, 0.0, None);
+            }
+            None => {}
+        }
         let traces = (!saver.beams_off(now)).then(|| scopes.traces(mode, &samples, dt, renderer.keep(dt)));
         renderer.frame(traces.as_ref(), dt, now);
         frames += 1;

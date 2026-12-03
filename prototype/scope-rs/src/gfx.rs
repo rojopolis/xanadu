@@ -14,7 +14,7 @@ use crate::card::{Card, Marquee};
 use crate::idle::Effect;
 use crate::scopes::{Traces, MAX_POINTS};
 use crate::text::flipped_bytes;
-use crate::trace::Path;
+use crate::trace::{Path, VEC_POINTS};
 
 const VEC_TEX_W: usize = 2048; // points texture width
 const VEC_INTRO: f32 = 2.0; // seconds to trace a new picture the first time
@@ -24,6 +24,7 @@ const ART_OUT: f64 = 5.0;
 const MARQUEE_PAUSE: f64 = 1.5; // a title too long to fit waits this long after the cover appears,
 const MARQUEE_SPEED: f64 = 60.0; // then scrolls at this many px/s,
 const MARQUEE_PERSIST: f32 = 25.0; // with a short phosphor decay (ms) so moving type doesn't smear
+const MOVING_PERSIST: f32 = 40.0; // likewise for a moving screen saver (ms)
 const MARQUEE_EDGE: f32 = 24.0; // px of soft fade at each end of the strip
 const BG: [f32; 3] = [2.0 / 255.0, 8.0 / 255.0, 4.0 / 255.0];
 
@@ -68,6 +69,7 @@ pub struct Renderer {
     w: i32,
     h: i32,
     vec_origin: [f32; 2],
+    vec_rect: Rect,
     vec_box: f32,
     phos: Target,
     b4: [Target; 2],
@@ -95,7 +97,21 @@ pub struct Renderer {
     mq: Option<ScrollingTitle>,
     mq_rect: Rect,
     idle: (i32, f32), // burn-in saver effect and progress (see idle.rs)
+    saver_tex: NativeTexture, // screen saver path, rewritten every frame
+    saver: Option<Saver>,     // a screen saver drawing instead of the picture
 }
+
+struct Saver {
+    moving: bool, // redrawn whole every frame under a short persistence, so motion stays crisp
+    count: usize,
+    spacing: f32,
+    head: f32,
+    period: f32,
+    effect: (i32, f32),
+    center: [f32; 2], // the effect's centre, in vec_box px
+}
+
+const SAVER_ROWS: usize = (VEC_POINTS + 4096) / VEC_TEX_W + 1;
 
 unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<NativeProgram, String> {
     let prog = gl.create_program()?;
@@ -207,6 +223,8 @@ impl Renderer {
                 .iter()
                 .map(|o| texture(&gl, w, h, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, Some(&flipped_bytes(o)), glow::LINEAR))
                 .collect();
+            let saver_tex =
+                texture(&gl, VEC_TEX_W as i32, SAVER_ROWS as i32, glow::RG32F, glow::RG, glow::FLOAT, None, glow::NEAREST);
             let blank = texture(&gl, 1, 1, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, Some(&[0; 4]), glow::LINEAR);
 
             let tri = gl.create_vertex_array()?;
@@ -250,10 +268,10 @@ impl Renderer {
 
             let vec_origin = [vec_rect[0] + (vec_rect[2] - vec_box) / 2.0, vec_rect[1] + (vec_rect[3] - vec_box) / 2.0];
             Ok(Renderer {
-                gl, s, w, h, vec_origin, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
+                gl, s, w, h, vec_origin, vec_rect, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
                 p_decay, p_down, p_blur, p_comp, p_beam, p_vec,
                 points: None, vec_head: 0.0, vec_period: VEC_INTRO, vec_start: 0.0,
-                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4], idle: (0, 0.0),
+                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4], idle: (0, 0.0), saver_tex, saver: None,
             })
         }
     }
@@ -355,6 +373,43 @@ impl Renderer {
         self.idle = (effect as i32, progress);
     }
 
+    /// Draw a screen saver `path` (in vec_box px) instead of the picture, or stop (None).
+    /// `restart` starts a new drawing, sketched in over `sketch` s; otherwise the path
+    /// replaces the previous frame's where the beam is. A `moving` drawing is redrawn whole
+    /// every frame with a short persistence. `effect` applies as for set_idle.
+    pub fn set_saver(
+        &mut self, path: Option<&Path>, restart: bool, moving: bool, sketch: f32, effect: Effect, progress: f32,
+        center: Option<[f32; 2]>,
+    ) {
+        let Some(path) = path else {
+            self.saver = None;
+            return;
+        };
+        let n = path.points.len().min(SAVER_ROWS * VEC_TEX_W);
+        let rows = n.div_ceil(VEC_TEX_W);
+        let mut data = vec![0f32; rows * VEC_TEX_W * 2];
+        for (i, p) in path.points[..n].iter().enumerate() {
+            data[i * 2] = p[0];
+            data[i * 2 + 1] = p[1];
+        }
+        let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.saver_tex));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, VEC_TEX_W as i32, rows as i32, glow::RG, glow::FLOAT,
+                glow::PixelUnpackData::Slice(Some(&bytes)),
+            );
+        }
+        let refresh = self.s.vector_refresh / 1000.0;
+        let (head, period) = match &self.saver {
+            Some(s) if !restart && moving => (s.head, s.period), // how much is sketched in so far
+            Some(s) if !restart => (s.head % n as f32, s.period),
+            _ => (0.0, sketch.max(refresh)),
+        };
+        let center = center.unwrap_or([self.vec_box / 2.0; 2]);
+        self.saver = Some(Saver { moving, count: n, spacing: path.spacing, head, period, effect: (effect as i32, progress), center });
+    }
+
     /// Phosphor retention over a frame of `dt` s.
     pub fn keep(&self, dt: f32) -> f32 {
         (-dt * 1000.0 / self.s.persistence).exp()
@@ -365,7 +420,8 @@ impl Renderer {
         let s = &self.s;
         let keep = self.keep(dt);
         let vec_tau = s.vector_persistence / 1000.0;
-        let keep_mq = (-dt * 1000.0 / MARQUEE_PERSIST).exp();
+        let moving = self.saver.as_ref().is_some_and(|sv| sv.moving);
+        let keep_mq = (-dt * 1000.0 / if moving { MOVING_PERSIST } else { MARQUEE_PERSIST }).exp();
         let (fw, fh) = (self.w as f32, self.h as f32);
         unsafe {
             let gl = &self.gl;
@@ -376,7 +432,8 @@ impl Renderer {
             u1f(gl, self.p_decay, "keep", keep);
             u1f(gl, self.p_decay, "keepVec", (-dt / vec_tau).exp());
             u1f(gl, self.p_decay, "keepFast", keep_mq);
-            u4f(gl, self.p_decay, "fastRect", if self.mq.is_some() { self.mq_rect } else { [0.0; 4] });
+            let fast = if moving { self.vec_rect } else if self.mq.is_some() { self.mq_rect } else { [0.0; 4] };
+            u4f(gl, self.p_decay, "fastRect", fast);
             self.pass(self.p_decay, Some(&self.phos));
 
             gl.blend_func(glow::ONE, glow::ONE);
@@ -409,7 +466,44 @@ impl Renderer {
             u1f(gl, self.p_vec, "progress", self.idle.1);
             u2f(gl, self.p_vec, "center", [self.vec_origin[0] + self.vec_box / 2.0, self.vec_origin[1] + self.vec_box / 2.0]);
             u1f(gl, self.p_vec, "box", self.vec_box);
-            let dark = self.idle.1 >= 1.0;
+            let dark = self.idle.1 >= 1.0 || self.saver.is_some();
+            if let Some(sv) = &mut self.saver {
+                let count = sv.count as f32;
+                let (start, end) = if sv.moving {
+                    // all of it every frame, once sketched in
+                    sv.head = (sv.head + count * dt / sv.period).min(count);
+                    (0, sv.head as i32)
+                } else {
+                    let start = sv.head as i32;
+                    sv.head += count * dt / sv.period;
+                    let end = sv.head as i32;
+                    if sv.head >= count {
+                        sv.head -= count;
+                        sv.period = s.vector_refresh / 1000.0;
+                    }
+                    (start, end)
+                };
+                if end > start && sv.effect.1 < 1.0 {
+                    let refresh = s.vector_refresh / 1000.0;
+                    let (count, spacing, effect, moving, center) = (sv.count, sv.spacing, sv.effect, sv.moving, sv.center);
+                    self.bind(0, self.saver_tex);
+                    gl.use_program(Some(self.p_vec));
+                    u1i(gl, self.p_vec, "effect", effect.0);
+                    u1f(gl, self.p_vec, "progress", effect.1);
+                    u2f(gl, self.p_vec, "center", [self.vec_origin[0] + center[0], self.vec_origin[1] + center[1]]);
+                    u1i(gl, self.p_vec, "count", count as i32);
+                    u2f(gl, self.p_vec, "origin", self.vec_origin);
+                    u2f(gl, self.p_vec, "shift", [0.0, 0.0]);
+                    u4f(gl, self.p_vec, "clip", self.vec_rect); // keep flying debris on this tube
+                    u1f(gl, self.p_vec, "clipEdge", 2.0);
+                    u1f(gl, self.p_vec, "sigma", s.vector_beam);
+                    let fresh = if moving { 1.0 - keep_mq } else { 1.0 - (-refresh / vec_tau).exp() };
+                    u1f(gl, self.p_vec, "energy", s.vector_intensity * spacing * fresh);
+                    let end = if moving { end.min(count as i32 - 1) } else { end };
+                    gl.draw_arrays(glow::TRIANGLES, 6 * start, 6 * (end - start));
+                }
+            }
+            u2f(gl, self.p_vec, "center", [self.vec_origin[0] + self.vec_box / 2.0, self.vec_origin[1] + self.vec_box / 2.0]);
             if let Some(p) = &self.points {
                 if now >= self.vec_start && !dark {
                     let count = p.count as f32;
@@ -427,7 +521,8 @@ impl Renderer {
                         u1i(gl, self.p_vec, "count", p.count as i32);
                         u2f(gl, self.p_vec, "origin", self.vec_origin);
                         u2f(gl, self.p_vec, "shift", [0.0, 0.0]);
-                        u1f(gl, self.p_vec, "clipEdge", 0.0);
+                        u4f(gl, self.p_vec, "clip", self.vec_rect); // keep flying debris on this tube
+                        u1f(gl, self.p_vec, "clipEdge", 2.0);
                         u1f(gl, self.p_vec, "sigma", s.vector_beam);
                         u1f(gl, self.p_vec, "energy", s.vector_intensity * p.spacing * (1.0 - (-refresh / vec_tau).exp()));
                         gl.draw_arrays(glow::TRIANGLES, 6 * start, 6 * (end - start));

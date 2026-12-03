@@ -48,6 +48,12 @@ fn text_mask(text: &str, font: &Font) -> RgbaImage {
     fit_within(font.render(text, [255, 255, 255], Some([0, 0, 0])), ART_MAX)
 }
 
+/// `text` traced into strokes fitted and centred in a w x h box.
+pub fn text_strokes(text: &str, font: &Font, w: f32, h: f32) -> Vec<Stroke> {
+    let (tw, th) = font.size(text);
+    trace(&text_mask(text, font), w, h, 4, tw.max(th) as f32, Some(&[110.0]))
+}
+
 /// Whether the title fits the strip at >= 45% of full height (otherwise it scrolls).
 fn title_fits(title: &str, font: &Font, box_w: f32, box_h: f32) -> bool {
     font.size(title).0 as f32 <= box_w * font.height() as f32 / box_h / 0.45
