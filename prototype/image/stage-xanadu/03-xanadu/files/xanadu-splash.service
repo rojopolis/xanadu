@@ -5,8 +5,8 @@ After=systemd-udev-trigger.service
 Before=sysinit.target
 
 [Service]
-Type=oneshot
 ExecStart=/usr/local/lib/xanadu/xanadu-splash
+RuntimeMaxSec=5min
 
 [Install]
 WantedBy=sysinit.target

@@ -26,12 +26,29 @@ install -d /var/lib/systemd/linger
 touch /var/lib/systemd/linger/xanadu
 install -d -o xanadu -g xanadu /home/xanadu/.local /home/xanadu/.local/state
 
-# Boot splash, pre-converted to the framebuffer's format (1920x515 RGB565).
+# Boot splash, pre-converted to the framebuffer's format (1920x515 RGB565): the LOADING
+# frame with an empty bar, plus the region where the full-bar frame clearly differs from
+# it (ignoring film grain, padded for the bloom), which xanadu-splash reveals left to right.
 python3 - <<'PY'
+import json
 import numpy as np
 from PIL import Image
-im = Image.open("/opt/xanadu/splash.png").convert("RGB")
-a = np.asarray(im, dtype=np.uint16)
-((a[..., 0] >> 3) << 11 | (a[..., 1] >> 2) << 5 | (a[..., 2] >> 3)).astype("<u2").tofile("/opt/xanadu/splash.rgb565")
+
+def load(path):
+    return np.asarray(Image.open(path).convert("RGB"), dtype=np.int16)
+
+def rgb565(a):
+    a = a.astype(np.uint16)
+    return ((a[..., 0] >> 3) << 11 | (a[..., 1] >> 2) << 5 | (a[..., 2] >> 3)).astype("<u2")
+
+empty, full = load("/opt/xanadu/splash.png"), load("/opt/xanadu/splash-full.png")
+ys, xs = np.nonzero(np.abs(full - empty).max(axis=2) > 24)
+pad = 12
+box = dict(x0=int(xs.min()) - pad, y0=int(ys.min()) - pad, x1=int(xs.max()) + 1 + pad, y1=int(ys.max()) + 1 + pad)
+empty, full = rgb565(empty), rgb565(full)
+empty.tofile("/opt/xanadu/splash.rgb565")
+full[box["y0"]:box["y1"], box["x0"]:box["x1"]].tofile("/opt/xanadu/splash-bar.rgb565")
+with open("/opt/xanadu/splash-bar.json", "w") as f:
+    json.dump(box, f)
 PY
 systemctl enable xanadu-splash
