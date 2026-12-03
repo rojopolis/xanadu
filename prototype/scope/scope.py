@@ -43,6 +43,7 @@ VEC_SPACING = 1.2        # px between beam points along a stroke (at least)
 VEC_TEX_W = 2048         # points texture width
 VEC_INTRO = 2.0          # seconds to trace a new picture the first time
 UPDATE_STATUS = "/run/xanadu/update.json"   # written by the OTA updater (xanadu-update)
+READY_FLAG = "/tmp/xanadu-scope-ready"       # tells the boot splash the scope owns the display
 ART_IN = 0.4             # a new cover fades in over this long,
 ART_HOLD = 3.0           # is shown alone until this point, then traced over and faded out
 ART_OUT = 5.0
@@ -385,8 +386,8 @@ def build_card(art, title, size, font):
 
 def update_path(logo_strokes, status, font, box):
     """Beam path for the idle tube during an OTA update: logo, a status line, a progress bar."""
-    label = {"downloading": "DOWNLOADING", "installing": "INSTALLING",
-             "installed": "RESTARTING SOON"}.get(status.get("state"), "UPDATING")
+    label = {"downloading": "DOWNLOADING", "installing": "INSTALLING", "installed": "RESTARTING SOON",
+             "loading": "LOADING"}.get(status.get("state"), "UPDATING")
     text = f"{label} {status.get('version', '')}".strip()
     traced = trace(render_text(text, font, (255, 255, 255), (0, 0, 0)), box * 0.8, box * 0.08,
                    work_px=max(font.size(text)), thresholds=[110])
@@ -402,7 +403,7 @@ def update_path(logo_strokes, status, font, box):
     return beam_path([], priority=logo_strokes + strokes)
 
 
-def read_update_status(path=UPDATE_STATUS):
+def read_update_status(path):
     try:
         with open(path) as f:
             return json.load(f)
@@ -902,6 +903,8 @@ def main():
     ap.add_argument("--screenshot", help="save a PNG after --frames frames and exit")
     ap.add_argument("--frames", type=int, default=120)
     ap.add_argument("--stats", action="store_true", help="print frame rate and CPU time every 5 s")
+    ap.add_argument("--update-status", default=UPDATE_STATUS,
+                    help="OTA progress file to show on the idle tube (also used to render the boot splash)")
     args = ap.parse_args()
 
     # Only display + font: pygame.init() would also open an (idle) audio output stream.
@@ -915,6 +918,7 @@ def main():
     pygame.display.set_caption("Xanadu Scope")
     pygame.mouse.set_visible(False)
     ctx = moderngl.create_context(require=310, context=EGLLoader())
+    open(READY_FLAG, "w").close()
     W, H = ctx.screen.size
     font = pygame.font.SysFont("monospace", 20, bold=True)
 
@@ -984,11 +988,11 @@ def main():
         if now - update_checked >= 0.5:                  # OTA progress, shown on the idle tube
             update_checked = now
             try:
-                mtime = os.stat(UPDATE_STATUS).st_mtime
+                mtime = os.stat(args.update_status).st_mtime
             except OSError:
                 mtime = None
             if mtime != update_mtime:
-                update_mtime, update = mtime, read_update_status() if mtime else None
+                update_mtime, update = mtime, read_update_status(args.update_status) if mtime else None
                 if not showing_art:
                     renderer.set_path(idle_path(), intro=False)
 

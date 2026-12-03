@@ -1,0 +1,28 @@
+#!/bin/sh
+# Opt-in SSH. Release images ship without SSH keys; an owner enables SSH for their own
+# device by putting an authorized_keys file on the SD card's AUTOBOOT partition (FAT, so
+# any computer can write it). Host keys are generated per device on the data partition,
+# never shipped in the image.
+mnt=/run/xanadu-autoboot-keys
+home=/home/xanadu/.ssh
+
+mkdir -p "$mnt"
+if mount -o ro /dev/disk/by-partlabel/autoboot "$mnt" 2>/dev/null; then
+	if [ -s "$mnt/authorized_keys" ]; then
+		install -d -o xanadu -g xanadu -m 700 "$home"
+		tr -d '\r' < "$mnt/authorized_keys" > "$home/authorized_keys"   # tolerate Windows line endings
+		chown xanadu:xanadu "$home/authorized_keys"
+		chmod 600 "$home/authorized_keys"
+	fi
+	umount "$mnt"
+fi
+[ -s "$home/authorized_keys" ] || exit 0          # no keys from the card or the build: SSH stays off
+
+keys=/data/ssh
+mountpoint -q /data || keys=/run/ssh-host-keys
+install -d -m 700 "$keys"
+for t in ed25519 ecdsa rsa; do
+	[ -f "$keys/ssh_host_${t}_key" ] || ssh-keygen -q -t "$t" -N "" -f "$keys/ssh_host_${t}_key"
+done
+for t in ed25519 ecdsa rsa; do echo "HostKey $keys/ssh_host_${t}_key"; done > /etc/ssh/sshd_config.d/10-xanadu-host-keys.conf
+systemctl start --no-block ssh.service

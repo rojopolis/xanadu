@@ -1,8 +1,9 @@
 #!/bin/bash -e
 
-# Fixed SSH host keys: the root is read-only, so first-boot regeneration would rerun every boot.
-ssh-keygen -A
-systemctl disable regenerate_ssh_host_keys 2>/dev/null || true
+# SSH host keys are made per device by xanadu-ssh, on the data partition; none ship in the image.
+rm -f /etc/ssh/ssh_host_*
+systemctl disable regenerate_ssh_host_keys sshswitch 2>/dev/null || true
+systemctl enable xanadu-ssh
 systemctl disable rpi-resize 2>/dev/null || true
 [ -d /etc/cloud ] && touch /etc/cloud/cloud-init.disabled
 

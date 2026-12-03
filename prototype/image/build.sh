@@ -14,7 +14,9 @@
 #   WORK                build directory (default ~/image/work)
 #
 # Secrets (prototype/image/secrets/, gitignored):
-#   authorized_keys     optional SSH public keys for the "xanadu" user; without it SSH is off
+#   authorized_keys     optional SSH public keys baked in for the "xanadu" user. Without them
+#                       SSH stays off unless the SD card's AUTOBOOT partition (FAT, writable
+#                       from any computer) carries an authorized_keys file at boot.
 #   rauc/key.pem, rauc/cert.pem
 #                       update signing key and certificate, created on the first build.
 #                       Devices only accept bundles signed by the cert baked into them, so

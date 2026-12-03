@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable SSH if the SD card carries authorized_keys
+After=local-fs.target xanadu-persist.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/xanadu/xanadu-ssh
+
+[Install]
+WantedBy=multi-user.target

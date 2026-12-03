@@ -166,7 +166,7 @@ def main():
         clear_report()
         raise
     finally:
-        subprocess.run(["umount", TMP])
+        subprocess.run(["umount", "--lazy", TMP])        # rauc may still hold the bundle open
     report("installed", want, 1.0)
 
     wait_idle()

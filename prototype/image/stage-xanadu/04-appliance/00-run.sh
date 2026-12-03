@@ -15,4 +15,7 @@ echo 'LABEL=XANADUDATA  /data  ext4  defaults,noatime,nofail,x-systemd.device-ti
 install -d "${ROOTFS_DIR}/data"
 install -m 755 files/xanadu-persist "${ROOTFS_DIR}/usr/local/sbin/"
 install -m 644 files/xanadu-persist.service "${ROOTFS_DIR}/etc/systemd/system/"
+install -D -m 755 files/xanadu-ssh "${ROOTFS_DIR}/usr/local/lib/xanadu/xanadu-ssh"
+install -m 644 files/xanadu-ssh.service "${ROOTFS_DIR}/etc/systemd/system/"
+install -m 644 files/20-xanadu.conf "${ROOTFS_DIR}/etc/ssh/sshd_config.d/"
 install -m 755 files/overlay "${ROOTFS_DIR}/etc/initramfs-tools/scripts/overlay"
