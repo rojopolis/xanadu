@@ -12,6 +12,7 @@ mod card;
 mod display;
 mod gfx;
 mod meta;
+mod scopes;
 mod text;
 mod trace;
 
@@ -19,11 +20,11 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use clap::Parser;
-use image::{Rgba, RgbaImage};
 
-use audio::{triggered_window, Capture, Demo, Source, CHANNELS};
+use audio::{Capture, Demo, Source};
 use card::{build_card, idle_path, update_logo, update_path, Card, Fonts};
-use gfx::{Rect, Renderer, Settings, WINDOW};
+use gfx::{Rect, Renderer, Settings};
+use scopes::{Mode, Scopes, HISTORY};
 use trace::Path;
 
 const READY_FLAG: &str = "/tmp/xanadu-scope-ready"; // tells the boot splash the scope owns the display
@@ -93,54 +94,13 @@ struct Args {
     /// OTA progress file to show on the idle tube (also used to render the boot splash)
     #[arg(long, default_value = "/run/xanadu/update.json")]
     update_status: String,
-}
-
-/// Static layer: graticule in the red channel, labels in green (sampled through the warp).
-fn build_overlay(w: u32, h: u32, panels: &[Rect; 2], font: &text::Font) -> RgbaImage {
-    let mut img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]));
-    let put = |img: &mut RgbaImage, x: i64, y: i64, v: u8| {
-        if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-            img.get_pixel_mut(x as u32, y as u32)[0] = v;
-        }
-    };
-    for (p, label) in panels.iter().zip(["L", "R"]) {
-        let (x0, y0, pw, ph) = (p[0] as i64, p[1] as i64, p[2] as i64, p[3] as i64);
-        for i in 1..10 {
-            let x = x0 + pw * i / 10;
-            for y in y0..=y0 + ph {
-                put(&mut img, x, y, if i == 5 { 255 } else { 150 });
-            }
-        }
-        for i in 1..8 {
-            let y = y0 + ph * i / 8;
-            for x in x0..=x0 + pw {
-                put(&mut img, x, y, if i == 4 { 255 } else { 150 });
-            }
-        }
-        let (cx, cy) = (x0 + pw / 2, y0 + ph / 2);
-        for i in (1..50).filter(|i| i % 5 != 0) {
-            // minor ticks on the centre axes, 5 per division
-            let x = x0 + pw * i / 50;
-            for y in cy - 4..=cy + 4 {
-                put(&mut img, x, y, 220);
-            }
-        }
-        for i in (1..40).filter(|i| i % 5 != 0) {
-            let y = y0 + ph * i / 40;
-            for x in cx - 4..=cx + 4 {
-                put(&mut img, x, y, 220);
-            }
-        }
-        let text = font.render(label, [0, 255, 0], None);
-        for (tx, ty, px) in text.enumerate_pixels() {
-            let (x, y) = (x0 + 24 + tx as i64, y0 + 18 + ty as i64);
-            if x < w as i64 && y < h as i64 {
-                let g = &mut img.get_pixel_mut(x as u32, y as u32)[1];
-                *g = (*g as u32).max(px[3] as u32) as u8;
-            }
-        }
-    }
-    img
+    /// file holding the side tubes' mode (waveform, spectrum or xy); the Stream Deck
+    /// writes it [default: ~/.local/state/xanadu/scope-mode]
+    #[arg(long)]
+    mode_file: Option<String>,
+    /// start in this mode (waveform, spectrum or xy) until the mode file changes
+    #[arg(long)]
+    mode: Option<String>,
 }
 
 fn read_status(path: &str) -> Option<serde_json::Value> {
@@ -160,9 +120,7 @@ fn cpu_time() -> f64 {
 fn run(args: Args) -> Result<(), String> {
     let hex = |i: usize| u8::from_str_radix(args.color.get(i..i + 2).unwrap_or("ff"), 16).unwrap_or(255) as f32 / 255.0;
     let settings = Settings {
-        gain: args.gain,
         persistence: args.persistence,
-        intensity: args.intensity,
         beam: args.beam,
         curvature: args.curvature,
         vector_refresh: args.vector_refresh,
@@ -186,9 +144,16 @@ fn run(args: Args) -> Result<(), String> {
     let vec_rect: Rect = [pad * 2.0 + panel_w, pad, art_size, art_size];
     let vec_box = (art_size * 0.86).floor(); // keep the picture clear of the curved edges
 
-    let overlay = build_overlay(w, h, &panels, &fonts.label);
-    let mut renderer =
-        Renderer::new(display.gl(), settings, (w, h), panels, vec_rect, vec_box, &overlay)?;
+    let overlays: Vec<_> = Mode::ALL.iter().map(|&m| scopes::overlay(m, w, h, &panels, &fonts.label, &fonts.small)).collect();
+    let mut renderer = Renderer::new(display.gl(), settings, (w, h), panels, vec_rect, vec_box, &overlays)?;
+    let mut scopes = Scopes::new(panels, args.gain, args.intensity);
+    let mode_file = args.mode_file.clone().unwrap_or_else(|| {
+        format!("{}/.local/state/xanadu/scope-mode", std::env::var("HOME").unwrap_or_default())
+    });
+    let read_mode = || std::fs::read_to_string(&mode_file).ok().and_then(|s| Mode::parse(&s));
+    let mut mode = args.mode.as_deref().and_then(Mode::parse).or_else(read_mode).unwrap_or(Mode::Waveform);
+    let (mut mode_mtime, mut mode_checked) = (mtime(&mode_file), -1.0);
+    renderer.set_mode(mode.index());
 
     let idle = idle_path(&fonts, vec_box);
     let logo = update_logo(&fonts, vec_box);
@@ -266,10 +231,22 @@ fn run(args: Args) -> Result<(), String> {
             }
         }
 
-        let samples = source.latest(WINDOW * 3);
-        let windows = [triggered_window(&samples, 0, WINDOW), triggered_window(&samples, 1, WINDOW)];
-        debug_assert_eq!(windows.len(), CHANNELS);
-        renderer.frame(&windows, dt, now);
+        if now - mode_checked >= 0.1 {
+            // the Stream Deck's mode key
+            mode_checked = now;
+            let m = mtime(&mode_file);
+            if m != mode_mtime {
+                mode_mtime = m;
+                if let Some(new) = read_mode() {
+                    mode = new;
+                    renderer.set_mode(mode.index());
+                }
+            }
+        }
+
+        let samples = source.latest(HISTORY);
+        let traces = scopes.traces(mode, &samples, dt, renderer.keep(dt));
+        renderer.frame(&traces, dt, now);
         frames += 1;
 
         if let Some(path) = &args.screenshot {

@@ -10,12 +10,11 @@
 use glow::{HasContext, NativeFramebuffer, NativeProgram, NativeTexture, NativeVertexArray};
 use image::RgbaImage;
 
-use crate::audio::CHANNELS;
 use crate::card::{Card, Marquee};
+use crate::scopes::{Traces, MAX_POINTS};
 use crate::text::flipped_bytes;
 use crate::trace::Path;
 
-pub const WINDOW: usize = 1024; // samples shown per trace (~21 ms at 48 kHz)
 const VEC_TEX_W: usize = 2048; // points texture width
 const VEC_INTRO: f32 = 2.0; // seconds to trace a new picture the first time
 const ART_IN: f64 = 0.4; // a new cover fades in over this long,
@@ -32,9 +31,7 @@ const QUAD: &str = include_str!("shaders/beam_quad.glsl");
 pub type Rect = [f32; 4]; // x, y, w, h in screen px
 
 pub struct Settings {
-    pub gain: f32,
     pub persistence: f32,
-    pub intensity: f32,
     pub beam: f32,
     pub curvature: f32,
     pub vector_refresh: f32,
@@ -69,14 +66,14 @@ pub struct Renderer {
     s: Settings,
     w: i32,
     h: i32,
-    panels: [Rect; 2],
     vec_origin: [f32; 2],
     vec_box: f32,
     phos: Target,
     b4: [Target; 2],
     b8: [Target; 2],
-    samples: NativeTexture,
-    overlay: NativeTexture,
+    traces: NativeTexture, // MAX_POINTS x 2 points (RG, screen px), a row per tube
+    overlays: Vec<NativeTexture>,
+    mode: usize, // which overlay
     blank: NativeTexture,
     tri: NativeVertexArray,
     empty: NativeVertexArray,
@@ -187,7 +184,7 @@ unsafe fn u4fv(gl: &glow::Context, p: NativeProgram, name: &str, v: &[Rect]) {
 impl Renderer {
     pub fn new(
         gl: glow::Context, s: Settings, size: (u32, u32), panels: [Rect; 2], vec_rect: Rect,
-        vec_box: f32, overlay: &RgbaImage,
+        vec_box: f32, overlays: &[RgbaImage],
     ) -> Result<Renderer, String> {
         let (w, h) = (size.0 as i32, size.1 as i32);
         unsafe {
@@ -203,9 +200,11 @@ impl Renderer {
             let phos = target(&gl, w, h);
             let b4 = [target(&gl, w / 4, h / 4), target(&gl, w / 4, h / 4)];
             let b8 = [target(&gl, w / 8, h / 8), target(&gl, w / 8, h / 8)];
-            let samples = texture(&gl, WINDOW as i32, CHANNELS as i32, glow::R32F, glow::RED, glow::FLOAT, None, glow::NEAREST);
-            let ov = flipped_bytes(overlay);
-            let overlay = texture(&gl, w, h, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, Some(&ov), glow::LINEAR);
+            let traces = texture(&gl, MAX_POINTS as i32, 2, glow::RG32F, glow::RG, glow::FLOAT, None, glow::NEAREST);
+            let overlays = overlays
+                .iter()
+                .map(|o| texture(&gl, w, h, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, Some(&flipped_bytes(o)), glow::LINEAR))
+                .collect();
             let blank = texture(&gl, 1, 1, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, Some(&[0; 4]), glow::LINEAR);
 
             let tri = gl.create_vertex_array()?;
@@ -221,12 +220,9 @@ impl Renderer {
 
             let (fw, fh) = (w as f32, h as f32);
             gl.use_program(Some(p_beam));
-            u1i(&gl, p_beam, "samples", 0);
-            u4fv(&gl, p_beam, "rects", &panels);
+            u1i(&gl, p_beam, "points", 0);
             u2f(&gl, p_beam, "res", [fw, fh]);
-            u1f(&gl, p_beam, "gain", s.gain);
             u1f(&gl, p_beam, "sigma", s.beam);
-            u1i(&gl, p_beam, "n", WINDOW as i32);
             gl.use_program(Some(p_vec));
             u1i(&gl, p_vec, "points", 0);
             u2f(&gl, p_vec, "res", [fw, fh]);
@@ -252,7 +248,7 @@ impl Renderer {
 
             let vec_origin = [vec_rect[0] + (vec_rect[2] - vec_box) / 2.0, vec_rect[1] + (vec_rect[3] - vec_box) / 2.0];
             Ok(Renderer {
-                gl, s, w, h, panels, vec_origin, vec_box, phos, b4, b8, samples, overlay, blank, tri, empty,
+                gl, s, w, h, vec_origin, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
                 p_decay, p_down, p_blur, p_comp, p_beam, p_vec,
                 points: None, vec_head: 0.0, vec_period: VEC_INTRO, vec_start: 0.0,
                 art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4],
@@ -347,10 +343,20 @@ impl Renderer {
         self.gl.bind_texture(glow::TEXTURE_2D, Some(t));
     }
 
-    /// Draw a frame: `windows` holds WINDOW samples per channel; `dt` is the frame time in s.
-    pub fn frame(&mut self, windows: &[Vec<f32>; CHANNELS], dt: f32, now: f64) {
+    /// Which graticule to show (an index into the overlays given to new()).
+    pub fn set_mode(&mut self, mode: usize) {
+        self.mode = mode;
+    }
+
+    /// Phosphor retention over a frame of `dt` s.
+    pub fn keep(&self, dt: f32) -> f32 {
+        (-dt * 1000.0 / self.s.persistence).exp()
+    }
+
+    /// Draw a frame with the side tubes' `traces`; `dt` is the frame time in s.
+    pub fn frame(&mut self, traces: &Traces, dt: f32, now: f64) {
         let s = &self.s;
-        let keep = (-dt * 1000.0 / s.persistence).exp();
+        let keep = self.keep(dt);
         let vec_tau = s.vector_persistence / 1000.0;
         let keep_mq = (-dt * 1000.0 / MARQUEE_PERSIST).exp();
         let (fw, fh) = (self.w as f32, self.h as f32);
@@ -367,19 +373,24 @@ impl Renderer {
             self.pass(self.p_decay, Some(&self.phos));
 
             gl.blend_func(glow::ONE, glow::ONE);
-            let data: Vec<u8> = windows.iter().flatten().flat_map(|f| f.to_ne_bytes()).collect();
-            self.bind(0, self.samples);
+            let n = traces.tubes[0].len().min(traces.tubes[1].len()).min(MAX_POINTS);
+            let data: Vec<u8> = traces.tubes.iter().flat_map(|t| &t[..n]).flatten().flat_map(|f| f.to_ne_bytes()).collect();
+            self.bind(0, self.traces);
             gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 0, WINDOW as i32, CHANNELS as i32, glow::RED, glow::FLOAT,
-                glow::PixelUnpackData::Slice(Some(&data)),
+                glow::TEXTURE_2D, 0, 0, 0, n as i32, 1, glow::RG, glow::FLOAT,
+                glow::PixelUnpackData::Slice(Some(&data[..n * 8])),
+            );
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 1, n as i32, 1, glow::RG, glow::FLOAT,
+                glow::PixelUnpackData::Slice(Some(&data[n * 8..])),
             );
             gl.bind_vertex_array(Some(self.empty));
             gl.use_program(Some(self.p_beam));
-            // A flat trace settles at `intensity` regardless of persistence or segment spacing.
-            let step = self.panels[0][2] / (WINDOW - 1) as f32;
-            u1f(gl, self.p_beam, "energy", s.intensity * step * (1.0 - keep));
+            u1f(gl, self.p_beam, "energy", traces.energy);
             u1f(gl, self.p_beam, "clipEdge", 0.0);
-            gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6 * (WINDOW as i32 - 1), CHANNELS as i32);
+            if n > 1 {
+                gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6 * (n as i32 - 1), 2);
+            }
 
             // Vector display: the beam advances along the path, redrawing it once per period.
             // A stroke peaks at `intensity` when redrawn and has faded to exp(-T/tau) by the next pass.
@@ -451,7 +462,7 @@ impl Renderer {
             self.bind(0, self.phos.tex);
             self.bind(1, self.b4[0].tex);
             self.bind(2, self.b8[0].tex);
-            self.bind(3, self.overlay);
+            self.bind(3, self.overlays[self.mode]);
             self.bind(4, self.art.unwrap_or(self.blank));
             self.bind(5, self.mq.as_ref().map_or(self.blank, |m| m.tex));
             gl.use_program(Some(self.p_comp));

@@ -13,6 +13,7 @@ const SANS: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"; // fo
 
 pub struct Fonts {
     pub label: Font, // graticule labels
+    pub small: Font, // graticule scale numbers
     pub logo: Font,  // the idle "XANADU"
     pub title: Font, // track titles and update status
 }
@@ -21,6 +22,7 @@ impl Fonts {
     pub fn load() -> Result<Fonts, String> {
         Ok(Fonts {
             label: Font::load(MONO, 20.0)?,
+            small: Font::load(MONO, 15.0)?,
             logo: Font::load(MONO, 72.0)?,
             title: Font::load(SANS, 64.0)?,
         })

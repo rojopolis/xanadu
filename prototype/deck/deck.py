@@ -8,13 +8,18 @@ redrawn when what they show changes. Volume goes to the source device itself, so
 phone's slider stays in sync; with no source connected the volume keys do nothing, so
 the Pi's own output stays at 0 dB.
 
+The scope key cycles the scope's side tubes through waveform, spectrum and X-Y; the
+choice is kept in ~/.local/state, which survives reboots on the appliance.
+
 Layout (15-key Stream Deck, 5 x 3):
 
-    [ art ][ art ][ art ][ vol - ][  vol +  ]
-    [ art ][ art ][ art ][ prev  ][  next   ]
-    [ art ][ art ][ art ][ play  ][ shuffle ]
+    [ art ][ art ][ art ][ vol - ][ vol + ]
+    [ art ][ art ][ art ][ prev  ][ next  ]
+    [ art ][ art ][ art ][ play  ][ scope ]
 """
 
+import math
+import os
 import time
 from urllib.parse import unquote, urlparse
 
@@ -30,7 +35,6 @@ MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
 SPS_NAME = "org.gnome.ShairportSync"
 SPS_PATH = "/org/gnome/ShairportSync"
 SPS_REMOTE = "org.gnome.ShairportSync.RemoteControl"
-SPS_ADVANCED = "org.gnome.ShairportSync.AdvancedRemoteControl"
 BLUEZ_PLAYER = "org.bluez.MediaPlayer1"
 BLUEZ_TRANSPORT = "org.bluez.MediaTransport1"
 PROPS = "org.freedesktop.DBus.Properties"
@@ -43,9 +47,11 @@ BG = (2, 8, 4)             # scope palette
 FG = (120, 255, 150)
 DIM = (30, 140, 60)
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+SCOPE_MODE = os.path.expanduser("~/.local/state/xanadu/scope-mode")   # read by xanadu-scope
+SCOPE_MODES = ["waveform", "spectrum", "xy"]
 
 COLS = 5
-KEYS = {"vol_down": 3, "vol_up": 4, "prev": 8, "next": 9, "play": 13, "shuffle": 14}
+KEYS = {"vol_down": 3, "vol_up": 4, "prev": 8, "next": 9, "play": 13, "scope": 14}
 ART_KEYS = [r * COLS + c for r in range(3) for c in range(3)]   # row-major, top left first
 
 
@@ -91,14 +97,6 @@ class AirPlay:
     def _remote(self):
         return dbus.Interface(self.bus.get_object(SPS_NAME, SPS_PATH), SPS_REMOTE)
 
-    def shuffle(self):
-        props = dbus.Interface(self.bus.get_object(SPS_NAME, SPS_PATH), PROPS)
-        return str(props.Get(SPS_ADVANCED, "Shuffle")).lower() == "on"
-
-    def toggle_shuffle(self):
-        self._remote().ShuffleSongs()
-
-
 
 class Bluetooth:
     name = "BLUETOOTH"
@@ -129,18 +127,6 @@ class Bluetooth:
             state = self.state()
             method = "Pause" if state and state[0] == "playing" else "Play"
         getattr(player, method)()
-
-    def shuffle(self):
-        if not self.path:
-            return None
-        props = dbus.Interface(self.bus.get_object("org.bluez", self.path), PROPS)
-        return str(props.Get(BLUEZ_PLAYER, "Shuffle")) != "off"
-
-    def toggle_shuffle(self):
-        if not self.path:
-            return
-        props = dbus.Interface(self.bus.get_object("org.bluez", self.path), PROPS)
-        props.Set(BLUEZ_PLAYER, "Shuffle", "off" if self.shuffle() else "alltracks")
 
     def _transport(self):
         """Path of the active A2DP transport under this player's device, or None."""
@@ -209,6 +195,50 @@ def draw_text(size, big, small=None, color=FG):
     return img
 
 
+def draw_scope_mode(size, mode):
+    """A tiny trace of what the scope is showing, over the mode's name."""
+    img = blank(size)
+    d = ImageDraw.Draw(img)
+    w, h = size
+    x0, x1, y0, y1 = w * 0.14, w * 0.86, h * 0.14, h * 0.66
+    cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
+    n = 80
+    if mode == "waveform":
+        pts = [(x0 + (x1 - x0) * i / n, cy - ry * (0.7 * math.sin(i / n * 4 * math.pi)
+                                                 + 0.25 * math.sin(i / n * 12 * math.pi))) for i in range(n + 1)]
+        label = "WAVE"
+    elif mode == "spectrum":
+        def level(u):
+            return 0.9 * math.exp(-((u - 0.25) / 0.08) ** 2) + 0.55 * math.exp(-((u - 0.5) / 0.05) ** 2) + 0.35 * (1 - u)
+        pts = [(x0 + (x1 - x0) * i / n, y1 - (y1 - y0) * min(1.0, level(i / n))) for i in range(n + 1)]
+        label = "SPECTRUM"
+    else:
+        pts = [(cx + rx * 0.8 * math.sin(3 * t), cy - ry * 0.95 * math.sin(2 * t))
+               for t in (i / n * 2 * math.pi for i in range(n + 1))]
+        label = "X-Y"
+    d.line(pts, fill=FG, width=2, joint="curve")
+    d.text((w / 2, h - 6), label, font=font(int(h * 0.16)), fill=FG, anchor="mb")
+    return img
+
+
+def scope_mode():
+    try:
+        with open(SCOPE_MODE) as f:
+            mode = f.read().strip()
+    except OSError:
+        mode = None
+    return mode if mode in SCOPE_MODES else SCOPE_MODES[0]
+
+
+def next_scope_mode():
+    mode = SCOPE_MODES[(SCOPE_MODES.index(scope_mode()) + 1) % len(SCOPE_MODES)]
+    os.makedirs(os.path.dirname(SCOPE_MODE), exist_ok=True)
+    tmp = SCOPE_MODE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(mode + "\n")
+    os.replace(tmp, SCOPE_MODE)
+
+
 def art_tiles(size, path):
     """Split the cover into 9 key images, skipping the strips hidden behind the bezels."""
     try:
@@ -259,8 +289,8 @@ class Controller:
             elif action in ("vol_down", "vol_up"):
                 if self.live:              # no source: leave the Pi's output alone
                     self.current.change_volume(action == "vol_up")
-            elif action == "shuffle":
-                self.current.toggle_shuffle()
+            elif action == "scope":
+                next_scope_mode()
         except dbus.DBusException as e:   # e.g. no AirPlay client connected
             print(f"{action}: {e.get_dbus_message()}", flush=True)
         self.refresh()
@@ -279,21 +309,14 @@ class Controller:
         live = st is not None and status != "stopped"
         self.live = live
         color = FG if live else DIM
-        shuffle = None
-        if live:
-            try:
-                shuffle = src.shuffle()
-            except dbus.DBusException:   # source doesn't report shuffle
-                pass
         size = self.size
 
         self._set(KEYS["prev"], ("prev", live), lambda: draw_icon(size, "prev", color))
         play_kind = "pause" if status == "playing" else "play"
         self._set(KEYS["play"], (play_kind, live), lambda: draw_icon(size, play_kind, color))
         self._set(KEYS["next"], ("next", live), lambda: draw_icon(size, "next", color))
-        self._set(KEYS["shuffle"], ("shuffle", shuffle, live),
-                  lambda: draw_text(size, {True: "ON", False: "OFF", None: "\u2013"}[shuffle], "SHUFFLE",
-                                    FG if shuffle else DIM))
+        mode = scope_mode()
+        self._set(KEYS["scope"], ("scope", mode), lambda: draw_scope_mode(size, mode))
         self._set(KEYS["vol_down"], ("vol-", live), lambda: draw_text(size, "\u2212", "VOL", color))
         self._set(KEYS["vol_up"], ("vol+", live), lambda: draw_text(size, "+", "VOL", color))
 
