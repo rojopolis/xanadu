@@ -7,9 +7,9 @@ TARGET="${1:-claude@juice.local}"
 SSH=(ssh -i "$HOME/.ssh/claude_juice" -o IdentitiesOnly=yes "$TARGET")
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$HERE" -czf - airplay scope ai deck systemd | "${SSH[@]}" '
+"$HERE/scope-rs/build.sh"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$HERE" -czf - airplay scope-rs/out ai deck systemd | "${SSH[@]}" '
   set -e
-  dpkg -s python3-moderngl python3-opencv >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-moderngl python3-opencv  # GPU scope, art tracing
   sudo install -d -o robert -g robert /home/robert/xanadu /home/robert/.config/systemd/user
   sudo tar -C /home/robert/xanadu --no-same-owner -xzf -
   sudo chown -R robert:robert /home/robert/xanadu

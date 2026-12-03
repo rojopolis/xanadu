@@ -31,23 +31,26 @@ install -d -o xanadu -g xanadu /home/xanadu/.local /home/xanadu/.local/state
 # it (ignoring film grain, padded for the bloom), which xanadu-splash reveals left to right.
 python3 - <<'PY'
 import json
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
-def load(path):
-    return np.asarray(Image.open(path).convert("RGB"), dtype=np.int16)
+def rgb565(im):
+    """Little-endian RGB565 bytes."""
+    r, g, b = im.split()
+    hi = ImageChops.add(r.point(lambda v: v & 0xF8), g.point(lambda v: v >> 5))
+    lo = ImageChops.add(g.point(lambda v: (v << 3) & 0xE0), b.point(lambda v: v >> 3))
+    return Image.merge("LA", (lo, hi)).tobytes()
 
-def rgb565(a):
-    a = a.astype(np.uint16)
-    return ((a[..., 0] >> 3) << 11 | (a[..., 1] >> 2) << 5 | (a[..., 2] >> 3)).astype("<u2")
-
-empty, full = load("/opt/xanadu/splash.png"), load("/opt/xanadu/splash-full.png")
-ys, xs = np.nonzero(np.abs(full - empty).max(axis=2) > 24)
+empty = Image.open("/opt/xanadu/splash.png").convert("RGB")
+full = Image.open("/opt/xanadu/splash-full.png").convert("RGB")
+diff = ImageChops.difference(full, empty).split()
+changed = ImageChops.lighter(ImageChops.lighter(diff[0], diff[1]), diff[2]).point(lambda v: 255 if v > 24 else 0)
+x0, y0, x1, y1 = changed.getbbox()
 pad = 12
-box = dict(x0=int(xs.min()) - pad, y0=int(ys.min()) - pad, x1=int(xs.max()) + 1 + pad, y1=int(ys.max()) + 1 + pad)
-empty, full = rgb565(empty), rgb565(full)
-empty.tofile("/opt/xanadu/splash.rgb565")
-full[box["y0"]:box["y1"], box["x0"]:box["x1"]].tofile("/opt/xanadu/splash-bar.rgb565")
+box = dict(x0=x0 - pad, y0=y0 - pad, x1=x1 + pad, y1=y1 + pad)
+with open("/opt/xanadu/splash.rgb565", "wb") as f:
+    f.write(rgb565(empty))
+with open("/opt/xanadu/splash-bar.rgb565", "wb") as f:
+    f.write(rgb565(full.crop((box["x0"], box["y0"], box["x1"], box["y1"]))))
 with open("/opt/xanadu/splash-bar.json", "w") as f:
     json.dump(box, f)
 PY

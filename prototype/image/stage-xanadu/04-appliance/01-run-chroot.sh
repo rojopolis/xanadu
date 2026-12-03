@@ -17,19 +17,22 @@ for f in /usr/local/bin/shairport-sync /usr/local/bin/nqptp /opt/xanadu/app/xana
 	"/usr/lib/$arch/spa-0.2/bluez5/libspa-codec-bluez5-aac.so"; do
 	ldd "$f" | awk '/=> \// {print $3}'
 done | sort -u | xargs -r realpath | xargs -r dpkg -S 2>/dev/null | cut -d: -f1 | sort -u | xargs -r apt-mark manual
-# Exactly what 01-airplay and 02-bt-aac installed (a '*-dev' glob also catches runtime
-# dependencies such as python3-numpy-dev).
+# Exactly what 01-airplay and 02-bt-aac installed, plus the compilers and kernel headers
+# that come with the base image (a '*-dev' glob would also catch runtime dependencies).
 apt-get purge -y build-essential git autoconf automake libtool pkg-config meson ninja-build xxd \
 	libplist-utils libpopt-dev libconfig-dev libasound2-dev libavahi-client-dev libssl-dev libsoxr-dev \
 	libplist-dev libsodium-dev libavutil-dev libavcodec-dev libavformat-dev uuid-dev libgcrypt20-dev \
-	libpipewire-0.3-dev libglib2.0-dev libpulse-dev libfdk-aac-dev libbluetooth-dev libsbc-dev libdbus-1-dev
+	libpipewire-0.3-dev libglib2.0-dev libpulse-dev libfdk-aac-dev libbluetooth-dev libsbc-dev libdbus-1-dev \
+	gcc gcc-14 cpp cpp-14 gcc-aarch64-linux-gnu gcc-14-aarch64-linux-gnu cpp-aarch64-linux-gnu \
+	cpp-14-aarch64-linux-gnu libgcc-14-dev libc6-dev linux-libc-dev libcrypt-dev dpkg-dev manpages-dev make \
+	binutils binutils-aarch64-linux-gnu linux-headers-rpi-2712 linux-headers-rpi-v8
 apt-get autoremove --purge -y
 apt-get clean
 for f in /usr/local/bin/shairport-sync /usr/local/bin/nqptp /opt/xanadu/app/xanadu-scope \
 	"/usr/lib/$arch/spa-0.2/bluez5/libspa-codec-bluez5-aac.so"; do
 	if ldd "$f" | grep -q 'not found'; then echo "missing libraries for $f" >&2; ldd "$f" >&2; exit 1; fi
 done
-python3 -c 'import numpy, dbus, PIL' || { echo "missing app Python modules" >&2; exit 1; }
+python3 -c 'import dbus, PIL' || { echo "missing app Python modules" >&2; exit 1; }
 /opt/xanadu/deck-venv/bin/python -c 'import StreamDeck' || { echo "missing StreamDeck module" >&2; exit 1; }
 
 # Read-only root: mount it under a RAM overlay from the initramfs (boot=overlay).
