@@ -11,6 +11,7 @@ use glow::{HasContext, NativeFramebuffer, NativeProgram, NativeTexture, NativeVe
 use image::RgbaImage;
 
 use crate::card::{Card, Marquee};
+use crate::idle::Effect;
 use crate::scopes::{Traces, MAX_POINTS};
 use crate::text::flipped_bytes;
 use crate::trace::Path;
@@ -93,6 +94,7 @@ pub struct Renderer {
     pub art_shown: f64, // when the current cover arrived
     mq: Option<ScrollingTitle>,
     mq_rect: Rect,
+    idle: (i32, f32), // burn-in saver effect and progress (see idle.rs)
 }
 
 unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<NativeProgram, String> {
@@ -251,7 +253,7 @@ impl Renderer {
                 gl, s, w, h, vec_origin, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
                 p_decay, p_down, p_blur, p_comp, p_beam, p_vec,
                 points: None, vec_head: 0.0, vec_period: VEC_INTRO, vec_start: 0.0,
-                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4],
+                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4], idle: (0, 0.0),
             })
         }
     }
@@ -348,13 +350,18 @@ impl Renderer {
         self.mode = mode;
     }
 
+    /// Take the vector picture apart: `progress` 0 (whole) to 1 (gone) with `effect`.
+    pub fn set_idle(&mut self, effect: Effect, progress: f32) {
+        self.idle = (effect as i32, progress);
+    }
+
     /// Phosphor retention over a frame of `dt` s.
     pub fn keep(&self, dt: f32) -> f32 {
         (-dt * 1000.0 / self.s.persistence).exp()
     }
 
-    /// Draw a frame with the side tubes' `traces`; `dt` is the frame time in s.
-    pub fn frame(&mut self, traces: &Traces, dt: f32, now: f64) {
+    /// Draw a frame with the side tubes' `traces` (None: beams off); `dt` is the frame time in s.
+    pub fn frame(&mut self, traces: Option<&Traces>, dt: f32, now: f64) {
         let s = &self.s;
         let keep = self.keep(dt);
         let vec_tau = s.vector_persistence / 1000.0;
@@ -373,29 +380,38 @@ impl Renderer {
             self.pass(self.p_decay, Some(&self.phos));
 
             gl.blend_func(glow::ONE, glow::ONE);
-            let n = traces.tubes[0].len().min(traces.tubes[1].len()).min(MAX_POINTS);
-            let data: Vec<u8> = traces.tubes.iter().flat_map(|t| &t[..n]).flatten().flat_map(|f| f.to_ne_bytes()).collect();
-            self.bind(0, self.traces);
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 0, n as i32, 1, glow::RG, glow::FLOAT,
-                glow::PixelUnpackData::Slice(Some(&data[..n * 8])),
-            );
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 1, n as i32, 1, glow::RG, glow::FLOAT,
-                glow::PixelUnpackData::Slice(Some(&data[n * 8..])),
-            );
-            gl.bind_vertex_array(Some(self.empty));
-            gl.use_program(Some(self.p_beam));
-            u1f(gl, self.p_beam, "energy", traces.energy);
-            u1f(gl, self.p_beam, "clipEdge", 0.0);
-            if n > 1 {
-                gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6 * (n as i32 - 1), 2);
+            if let Some(traces) = traces {
+                let n = traces.tubes[0].len().min(traces.tubes[1].len()).min(MAX_POINTS);
+                let data: Vec<u8> = traces.tubes.iter().flat_map(|t| &t[..n]).flatten().flat_map(|f| f.to_ne_bytes()).collect();
+                self.bind(0, self.traces);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D, 0, 0, 0, n as i32, 1, glow::RG, glow::FLOAT,
+                    glow::PixelUnpackData::Slice(Some(&data[..n * 8])),
+                );
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D, 0, 0, 1, n as i32, 1, glow::RG, glow::FLOAT,
+                    glow::PixelUnpackData::Slice(Some(&data[n * 8..])),
+                );
+                gl.bind_vertex_array(Some(self.empty));
+                gl.use_program(Some(self.p_beam));
+                u1f(gl, self.p_beam, "energy", traces.energy);
+                u1f(gl, self.p_beam, "clipEdge", 0.0);
+                if n > 1 {
+                    gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6 * (n as i32 - 1), 2);
+                }
+
             }
 
             // Vector display: the beam advances along the path, redrawing it once per period.
             // A stroke peaks at `intensity` when redrawn and has faded to exp(-T/tau) by the next pass.
+            gl.use_program(Some(self.p_vec));
+            u1i(gl, self.p_vec, "effect", self.idle.0);
+            u1f(gl, self.p_vec, "progress", self.idle.1);
+            u2f(gl, self.p_vec, "center", [self.vec_origin[0] + self.vec_box / 2.0, self.vec_origin[1] + self.vec_box / 2.0]);
+            u1f(gl, self.p_vec, "box", self.vec_box);
+            let dark = self.idle.1 >= 1.0;
             if let Some(p) = &self.points {
-                if now >= self.vec_start {
+                if now >= self.vec_start && !dark {
                     let count = p.count as f32;
                     let start = self.vec_head as i32;
                     self.vec_head += count * dt / self.vec_period;
@@ -422,7 +438,7 @@ impl Renderer {
             // Scrolling title: redrawn whole every frame (two copies, one loop apart) so it
             // moves smoothly; it fades in as the cover fades out.
             if let Some(mq) = &self.mq {
-                if now >= self.vec_start {
+                if now >= self.vec_start && !dark {
                     let [x, y, _, _] = self.mq_rect;
                     self.bind(0, mq.points.tex);
                     gl.use_program(Some(self.p_vec));

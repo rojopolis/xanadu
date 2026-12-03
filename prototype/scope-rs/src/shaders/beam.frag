@@ -5,6 +5,7 @@ uniform vec4 clip;                    // x range fades out over clipEdge px; cli
 uniform float clipEdge;
 in vec2 local;
 in float len;
+in float vis;                         // per-segment brightness (burn-in saver)
 in vec2 scr;
 out vec4 o;
 float erf_(float x) {
@@ -18,5 +19,5 @@ void main() {
     if (clipEdge > 0.0)
         i *= smoothstep(clip.x, clip.x + clipEdge, scr.x) * smoothstep(clip.x + clip.z, clip.x + clip.z - clipEdge, scr.x)
            * step(clip.y, scr.y) * step(scr.y, clip.y + clip.w);
-    o = vec4(i * energy, 0.0, 0.0, 1.0);
+    o = vec4(i * energy * vis, 0.0, 0.0, 1.0);
 }

@@ -11,6 +11,7 @@ mod audio;
 mod card;
 mod display;
 mod gfx;
+mod idle;
 mod meta;
 mod scopes;
 mod text;
@@ -24,10 +25,12 @@ use clap::Parser;
 use audio::{Capture, Demo, Source};
 use card::{build_card, idle_path, update_logo, update_path, Card, Fonts};
 use gfx::{Rect, Renderer, Settings};
+use idle::{Effect, Idle, Timing};
 use scopes::{Mode, Scopes, HISTORY};
 use trace::Path;
 
 const READY_FLAG: &str = "/tmp/xanadu-scope-ready"; // tells the boot splash the scope owns the display
+const SILENCE: f32 = 3e-4; // peak below which the input counts as quiet (about -70 dBFS)
 
 #[derive(Parser)]
 #[command(about = "Phosphor oscilloscope and vector-display visualizer for Xanadu")]
@@ -101,6 +104,19 @@ struct Args {
     /// start in this mode (waveform, spectrum or xy) until the mode file changes
     #[arg(long)]
     mode: Option<String>,
+    /// burn-in saver: seconds of silence before the beams switch off and the picture goes
+    #[arg(long, default_value_t = 60.0)]
+    idle_after: f64,
+    /// burn-in saver: seconds the vector tube stays dark before the picture comes back
+    #[arg(long, default_value_t = 120.0)]
+    idle_dark: f64,
+    /// burn-in saver: seconds the picture shows before it goes again
+    #[arg(long, default_value_t = 60.0)]
+    idle_hold: f64,
+    /// burn-in saver: always use this effect (dissolve, disintegrate, crt-off, explode, melt)
+    /// instead of taking turns
+    #[arg(long)]
+    idle_effect: Option<String>,
 }
 
 fn read_status(path: &str) -> Option<serde_json::Value> {
@@ -193,6 +209,13 @@ fn run(args: Args) -> Result<(), String> {
         Box::new(Capture::start(&args.device).map_err(|e| format!("parec: {e}"))?)
     };
 
+    let only = match args.idle_effect.as_deref() {
+        Some(name) => Some(Effect::parse(name).ok_or(format!("unknown effect {name}"))?),
+        None => None,
+    };
+    let timing = Timing { after: args.idle_after, dark: args.idle_dark, hold: args.idle_hold };
+    let mut saver = Idle::new(timing, only, clock());
+
     let mut art_version = 0;
     let (mut frames, mut last) = (0u64, clock());
     let (mut stat_t, mut stat_n, mut stat_cpu) = (clock(), 0u32, 0.0);
@@ -245,8 +268,11 @@ fn run(args: Args) -> Result<(), String> {
         }
 
         let samples = source.latest(HISTORY);
-        let traces = scopes.traces(mode, &samples, dt, renderer.keep(dt));
-        renderer.frame(&traces, dt, now);
+        let peak = samples[samples.len() - 4096..].iter().flatten().fold(0f32, |m, s| m.max(s.abs()));
+        let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some());
+        renderer.set_idle(effect, progress);
+        let traces = (!saver.beams_off(now)).then(|| scopes.traces(mode, &samples, dt, renderer.keep(dt)));
+        renderer.frame(traces.as_ref(), dt, now);
         frames += 1;
 
         if let Some(path) = &args.screenshot {
@@ -261,7 +287,10 @@ fn run(args: Args) -> Result<(), String> {
         stat_cpu += cpu_time() - cpu0;
         stat_n += 1;
         if args.stats && now - stat_t >= 5.0 {
-            println!("{:.1} fps, {:.1} ms CPU/frame", stat_n as f64 / (now - stat_t), stat_cpu / stat_n as f64 * 1000.0);
+            println!(
+                "{:.1} fps, {:.1} ms CPU/frame, peak {:.1} dBFS, saver {:?} {:.2}",
+                stat_n as f64 / (now - stat_t), stat_cpu / stat_n as f64 * 1000.0, 20.0 * peak.max(1e-9).log10(), effect, progress
+            );
             (stat_t, stat_n, stat_cpu) = (now, 0, 0.0);
         }
     }
