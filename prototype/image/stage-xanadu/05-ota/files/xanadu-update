@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the latest Xanadu release from GitHub when nothing is playing.
+"""Install the latest Xanadu release from GitHub, rebooting into it when nothing is playing.
 
 Settings come from /data/update.conf, then /etc/xanadu/update.conf (the data partition
 wins, so a device can be repointed without a rebuild):
@@ -7,9 +7,10 @@ wins, so a device can be repointed without a rebuild):
     CHANNEL=stable           stable releases only, or "prerelease" to include tags
                              like v1.3.0-rc.1
 If the newest release is a higher version than /etc/xanadu-release and carries a
-.raucb bundle, the bundle is downloaded to RAM, installed into the inactive slot by
-RAUC, and the Pi reboots into it with tryboot. xanadu-health commits the new slot or
-rolls back.
+.raucb bundle, the bundle is downloaded to RAM and installed into the inactive slot by
+RAUC straight away (at idle CPU and I/O priority, so playback carries on), and the Pi
+reboots into it with tryboot once nothing is playing. xanadu-health commits the new slot
+or rolls back. An update left staged by a power cut is rebooted into on the next run.
 
 Progress goes to /run/xanadu/update.json ({"state", "version", "progress" 0-1}) for the
 scope to draw on its idle tube.
@@ -23,10 +24,12 @@ import sys
 import time
 import urllib.request
 
-IDLE_FOR = 5 * 60          # seconds of silence required before installing or rebooting
+IDLE_FOR = 5 * 60          # seconds of silence required before rebooting
 POLL = 30
 TMP = "/run/xanadu-update"
 STATUS = "/run/xanadu/update.json"
+PENDING = "/data/rauc/pending"       # written by the tryboot backend when a slot is staged
+TRIED = "/data/rauc/tried"           # we have rebooted into it: xanadu-health judges the result
 
 
 def setting(key, *paths):
@@ -143,9 +146,10 @@ def main():
     if subprocess.run(["rauc", "status", "--output-format=json"], capture_output=True).returncode:
         print("rauc is not ready")
         return 1
-    if os.path.exists("/data/rauc/pending"):
-        print("an update is already waiting for its trial boot")
-        return 0
+    if os.path.exists(PENDING):
+        print("an update is staged; rebooting into it once idle")
+        report("installed", "", 1.0)
+        return reboot_when_idle()
 
     have = setting("VERSION", "/etc/xanadu-release") or "0"
     want, url = newest_release(repo, setting("CHANNEL", *conf) == "prerelease")
@@ -154,7 +158,6 @@ def main():
         return 0
     print(f"update available: {have} -> {want}")
 
-    wait_idle()
     os.makedirs(TMP, exist_ok=True)
     subprocess.run(["mount", "-t", "tmpfs", "-o", "size=2g", "tmpfs", TMP], check=True)
     try:
@@ -168,9 +171,14 @@ def main():
     finally:
         subprocess.run(["umount", "--lazy", TMP])        # rauc may still hold the bundle open
     report("installed", want, 1.0)
+    return reboot_when_idle()
 
+
+def reboot_when_idle():
     wait_idle()
     print("rebooting into the new version (trial boot)")
+    open(TRIED, "w").close()
+    subprocess.run(["sync"])
     subprocess.run(["systemctl", "reboot", "--reboot-argument=0 tryboot"], check=True)
     return 0
 

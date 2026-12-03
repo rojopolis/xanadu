@@ -41,18 +41,18 @@ get-primary)
 	if [ -s "$STATE/pending" ]; then cat "$STATE/pending"; else committed; fi ;;
 set-primary)
 	c=$(committed)
-	if [ "$2" = "$c" ]; then rm -f "$STATE/pending"; write_autoboot "$c" "$(other "$c")"
-	else write_autoboot "$c" "$2"; echo "$2" > "$STATE/pending"; fi ;;
+	if [ "$2" = "$c" ]; then rm -f "$STATE/pending" "$STATE/tried"; write_autoboot "$c" "$(other "$c")"
+	else write_autoboot "$c" "$2"; echo "$2" > "$STATE/pending"; rm -f "$STATE/tried"; fi ;;
 get-state)
 	if [ -e "$STATE/bad-$2" ]; then echo bad; else echo good; fi ;;
 set-state)
 	if [ "$3" = good ]; then
 		rm -f "$STATE/bad-$2"
-		if trying && [ "$2" = "$(current)" ]; then write_autoboot "$2" "$(other "$2")"; rm -f "$STATE/pending"; fi
+		if trying && [ "$2" = "$(current)" ]; then write_autoboot "$2" "$(other "$2")"; rm -f "$STATE/pending" "$STATE/tried"; fi
 	else
 		touch "$STATE/bad-$2"
 		if [ "$(cat "$STATE/pending" 2>/dev/null)" = "$2" ]; then
-			rm -f "$STATE/pending"; c=$(committed); write_autoboot "$c" "$(other "$c")"
+			rm -f "$STATE/pending" "$STATE/tried"; c=$(committed); write_autoboot "$c" "$(other "$c")"
 		fi
 	fi ;;
 *)

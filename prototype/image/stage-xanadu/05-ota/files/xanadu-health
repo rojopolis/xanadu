@@ -8,11 +8,15 @@ trying=0
 current=$($backend get-current)
 
 if [ "$trying" = 0 ]; then
+	# A staged update that was rebooted into but brought us back here failed its trial
+	# (hang, watchdog reset). One that was never tried (power cut while staged) stays
+	# staged for xanadu-update to reboot into.
 	pending=$(cat /data/rauc/pending 2>/dev/null)
-	if [ -n "$pending" ] && [ "$pending" != "$current" ]; then
+	if [ -n "$pending" ] && [ "$pending" != "$current" ] && [ -e /data/rauc/tried ]; then
 		echo "trial boot of slot $pending did not complete; marking it bad"
 		rauc status mark-bad other
 	fi
+	rm -f /data/rauc/tried
 	rauc status mark-good
 	exit 0
 fi
