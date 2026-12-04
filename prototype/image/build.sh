@@ -66,6 +66,10 @@ cp -r "$HERE/stage-xanadu" pi-gen/
 files=pi-gen/stage-xanadu/03-xanadu/files
 mkdir -p "$files/app"
 "$PROTO/scope-rs/build.sh"                  # the scope is Rust, built in a trixie container
+"$PROTO/knob-fw/build.sh"                   # and the knob's Pico 2 firmware
+install -D -m 644 "$PROTO/knob-fw/out/xanadu-knob.uf2" "$files/knob/xanadu-knob.uf2"
+install -m 644 "$PROTO/knob-fw/out/xanadu-knob.version" "$files/knob/"
+cp "$PROTO/knob-fw/flash.sh" "$files/knob-flash"
 cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/deck/deck.py" "$PROTO/deck/sources.py" "$PROTO/deck/knob.py" \
   "$PROTO/airplay/shairport-sync.conf" "$files/app/"
 cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem

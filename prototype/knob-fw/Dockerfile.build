@@ -1,0 +1,5 @@
+# Firmware build environment: Rust for the RP2350's Cortex-M33 and picotool for the UF2.
+FROM rust:slim-trixie
+RUN rustup target add thumbv8m.main-none-eabihf \
+    && apt-get update -qq && apt-get install -y -qq --no-install-recommends picotool >/dev/null \
+    && rm -rf /var/lib/apt/lists/*

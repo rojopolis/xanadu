@@ -1,0 +1,2 @@
+# The knob (Pico 2 firmware, pid.codes 1209:0001): check its firmware whenever it appears.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="systemd", ENV{SYSTEMD_WANTS}+="xanadu-knob-update.service"

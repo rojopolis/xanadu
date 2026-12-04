@@ -1,0 +1,7 @@
+[Unit]
+Description=Bring the knob's firmware up to the image's version
+# Started by 61-xanadu-knob.rules whenever the knob appears (at boot, or plugged in).
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/xanadu/knob-flash --if-outdated /opt/xanadu/knob/xanadu-knob.uf2

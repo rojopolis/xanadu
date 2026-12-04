@@ -1,0 +1,22 @@
+[package]
+name = "xanadu-knob"
+version = "0.1.0"
+edition = "2021"
+description = "Pico 2 firmware: the Xanadu knob (Grayhill optical encoder + push switch) as a USB HID dial"
+publish = false
+
+[dependencies]
+cortex-m-rt = "0.7"
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-futures = "0.1"
+embassy-rp = { version = "0.10", features = ["rp235xa", "time-driver", "critical-section-impl"] }
+embassy-time = "0.5"
+embassy-usb = "0.6"
+panic-halt = "1"
+static_cell = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+debug = false
+codegen-units = 1

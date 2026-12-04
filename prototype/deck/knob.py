@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The knob below the centre scope (a Grayhill optical encoder with a push switch).
 
-The kernel turns it into two input devices (rotary-encoder and gpio-key overlays in
-config.txt): REL_X steps, one per detent, and KEY_ENTER. This turns those into:
+A Pico 2 reads it and appears over USB as a HID dial with a button (prototype/knob-fw):
+one input device with REL_DIAL, a step per detent, and BTN_0. (Wired to the Pi's GPIOs
+through the kernel's rotary-encoder and gpio-key overlays it would instead be REL_X and
+KEY_ENTER on two devices; both work.) This turns those into:
 
     turn               volume of the playing source (the phone's own slider moves)
     click              play / pause
@@ -36,20 +38,26 @@ VOLUME_EVERY = 0.08  # seconds between volume requests while turning
 RETRY = 2.0        # seconds between attempts to find the devices or the scope
 
 
+TURN = (ecodes.REL_DIAL, ecodes.REL_X)   # the Pico's dial, or the GPIO overlay's axis
+PRESS = (ecodes.BTN_0, ecodes.KEY_ENTER)
+
+
+KNOB_NAME = "Xanadu Knob"   # the Pico's USB product name (the kernel prefixes the maker)
+
+
 def find_devices(encoder_path=None, button_path=None):
-    """(encoder, button) input devices: the one reporting REL_X without mouse buttons, and
-    the one with KEY_ENTER and few other keys (not a keyboard)."""
-    encoder = evdev.InputDevice(encoder_path) if encoder_path else None
-    button = evdev.InputDevice(button_path) if button_path else None
+    """(encoder, button) input devices: the Pico knob, found by name (other devices, like
+    HDMI-CEC or the DAC's HID controls, also report keys and axes), or the given paths
+    (e.g. the GPIO overlays' devices)."""
+    if encoder_path or button_path:
+        encoder = evdev.InputDevice(encoder_path) if encoder_path else None
+        button = evdev.InputDevice(button_path) if button_path else encoder
+        return encoder, button
     for path in evdev.list_devices():
         dev = evdev.InputDevice(path)
-        caps = dev.capabilities()
-        keys = caps.get(ecodes.EV_KEY, [])
-        if encoder is None and ecodes.REL_X in caps.get(ecodes.EV_REL, []) and ecodes.BTN_LEFT not in keys:
-            encoder = dev
-        elif button is None and ecodes.KEY_ENTER in keys and len(keys) <= 4:
-            button = dev
-    return encoder, button
+        if KNOB_NAME in dev.name:
+            return dev, dev
+    return None, None
 
 
 class Scope:
@@ -164,7 +172,7 @@ def run(args):
         if encoder and button:
             break
         time.sleep(RETRY)
-    print(f"knob: {encoder.path} ({encoder.name}), {button.path} ({button.name})", flush=True)
+    print(f"knob: {encoder.path} ({encoder.name})" + ("" if button is encoder else f", {button.path} ({button.name})"), flush=True)
 
     pressed = None        # when the button went down
     hinted = held = spoiled = False
@@ -181,7 +189,8 @@ def run(args):
             due.append(click_due)
         if volume_steps:
             due.append(volume_due)
-        fds = [encoder.fd, button.fd] + ([scope.sock] if scope.sock else [])
+        devices = [encoder] if button is encoder else [encoder, button]
+        fds = [d.fd for d in devices] + ([scope.sock] if scope.sock else [])
         try:
             ready, _, _ = select.select(fds, [], [], max(0.0, min(due) - now))
         except (OSError, ValueError):
@@ -192,7 +201,7 @@ def run(args):
             scope.receive()
 
         turned = 0
-        for dev in (encoder, button):
+        for dev in devices:
             if dev.fd not in ready:
                 continue
             try:
@@ -200,9 +209,9 @@ def run(args):
             except OSError:
                 return
             for ev in events:
-                if ev.type == ecodes.EV_REL and ev.code == ecodes.REL_X:
+                if ev.type == ecodes.EV_REL and ev.code in TURN:
                     turned += ev.value
-                elif ev.type == ecodes.EV_KEY and ev.code == ecodes.KEY_ENTER and ev.value in (0, 1):
+                elif ev.type == ecodes.EV_KEY and ev.code in PRESS and ev.value in (0, 1):
                     if ev.value == 1:                          # down
                         pressed, hinted, held, spoiled = now, False, False, False
                     elif pressed is not None:                  # up
