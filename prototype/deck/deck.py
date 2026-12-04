@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Stream Deck controls for the Xanadu prototype.
 
-A 3 x 3 block of keys shows the album art as one picture; the remaining keys drive
+A 3 x 3 block of keys shows the album art as one picture (with no cover, the XANADU logo
+across its middle row, as on the scope); the remaining keys drive
 whichever source is active: AirPlay (shairport-sync's MPRIS/D-Bus interfaces on the
 session bus) or Bluetooth (BlueZ's AVRCP player on the system bus). Keys are only
 redrawn when what they show changes. Volume goes to the source device itself, so the
 phone's slider stays in sync; with no source connected the volume keys do nothing, so
 the Pi's own output stays at 0 dB.
 
-The scope key cycles the scope's side tubes through waveform, spectrum and X-Y; the
+The scope key cycles the scope's side tubes through waveform, spectrum, X-Y and VU; the
 choice is kept in ~/.local/state, which survives reboots on the appliance.
 
 Layout (15-key Stream Deck, 5 x 3):
@@ -18,10 +19,10 @@ Layout (15-key Stream Deck, 5 x 3):
     [ art ][ art ][ art ][ play  ][ scope ]
 """
 
+import json
 import math
 import os
 import time
-from urllib.parse import unquote, urlparse
 
 import dbus
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -29,136 +30,31 @@ from StreamDeck.DeviceManager import DeviceManager
 from StreamDeck.ImageHelpers import PILHelper
 from StreamDeck.Transport.Transport import TransportError
 
-MPRIS_NAME = "org.mpris.MediaPlayer2.ShairportSync"
-MPRIS_PATH = "/org/mpris/MediaPlayer2"
-MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
-SPS_NAME = "org.gnome.ShairportSync"
-SPS_PATH = "/org/gnome/ShairportSync"
-SPS_REMOTE = "org.gnome.ShairportSync.RemoteControl"
-BLUEZ_PLAYER = "org.bluez.MediaPlayer1"
-BLUEZ_TRANSPORT = "org.bluez.MediaTransport1"
-PROPS = "org.freedesktop.DBus.Properties"
+from sources import AirPlay, Bluetooth, pick_source
 
-BT_VOLUME_STEP = 8         # AVRCP absolute volume is 0-127
 REFRESH = 0.5              # seconds between state polls
 ART_GAP = 25               # px of picture hidden behind the bezel between keys, so the art lines up
 
 BG = (2, 8, 4)             # scope palette
-FG = (120, 255, 150)
-DIM = (30, 140, 60)
+FG = (64, 255, 112)        # the scope's default phosphor (P31 green); see scope_colours()
+SETTINGS = os.path.expanduser("~/.local/state/xanadu/settings.json")  # the scope's, from the knob menu
+PHOSPHORS = {"green": "40ff70", "amber": "ffb000", "white": "e6eeff", "blue": "4fa8ff"}  # as the scope
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+LOGO_FONT = "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf"   # the scope's logo face
+LOGO = ["XA", "NA", "DU"]   # two letters per key across the art block's middle row
 SCOPE_MODE = os.path.expanduser("~/.local/state/xanadu/scope-mode")   # read by xanadu-scope
-SCOPE_MODES = ["waveform", "spectrum", "xy"]
+SCOPE_MODES = ["waveform", "spectrum", "xy", "vu"]
 
 COLS = 5
 KEYS = {"vol_down": 3, "vol_up": 4, "prev": 8, "next": 9, "play": 13, "scope": 14}
 ART_KEYS = [r * COLS + c for r in range(3) for c in range(3)]   # row-major, top left first
 
 
-def font(size):
+def font(size, face=FONT):
     try:
-        return ImageFont.truetype(FONT, size)
+        return ImageFont.truetype(face, size)
     except OSError:
         return ImageFont.load_default(size)
-
-
-# --- sources -----------------------------------------------------------------
-
-class AirPlay:
-    name = "AIRPLAY"
-
-    def __init__(self, bus):
-        self.bus = bus
-
-    def state(self):
-        """(status, art_path) from shairport-sync's MPRIS interface, or None if it's not running."""
-        try:
-            props = dbus.Interface(self.bus.get_object(MPRIS_NAME, MPRIS_PATH), PROPS)
-            status = str(props.Get(MPRIS_PLAYER, "PlaybackStatus")).lower()
-            art = props.Get(MPRIS_PLAYER, "Metadata").get("mpris:artUrl")
-        except dbus.DBusException:
-            return None
-        return status, unquote(urlparse(str(art)).path) if art else None
-
-    def command(self, method):
-        player = dbus.Interface(self.bus.get_object(MPRIS_NAME, MPRIS_PATH), MPRIS_PLAYER)
-        getattr(player, method)()
-
-    def volume(self):
-        """Sender's volume, 0-100."""
-        props = dbus.Interface(self.bus.get_object(MPRIS_NAME, MPRIS_PATH), PROPS)
-        return round(float(props.Get(MPRIS_PLAYER, "Volume")) * 100)
-
-    def change_volume(self, up):
-        # DACP request to the sender, which moves its own slider and sends the new volume back.
-        remote = self._remote()
-        remote.VolumeUp() if up else remote.VolumeDown()
-
-    def _remote(self):
-        return dbus.Interface(self.bus.get_object(SPS_NAME, SPS_PATH), SPS_REMOTE)
-
-
-class Bluetooth:
-    name = "BLUETOOTH"
-
-    def __init__(self, bus):
-        self.bus = bus
-        self.path = None
-
-    def state(self):
-        """(status, None) from the connected phone's AVRCP player, or None if there isn't one."""
-        try:
-            objects = dbus.Interface(self.bus.get_object("org.bluez", "/"),
-                                     "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
-        except dbus.DBusException:
-            return None
-        for path, ifaces in objects.items():
-            if BLUEZ_PLAYER in ifaces:
-                self.path = path
-                return str(ifaces[BLUEZ_PLAYER].get("Status", "stopped")), None
-        self.path = None
-        return None
-
-    def command(self, method):
-        if not self.path:
-            return
-        player = dbus.Interface(self.bus.get_object("org.bluez", self.path), BLUEZ_PLAYER)
-        if method == "PlayPause":     # AVRCP has no toggle
-            state = self.state()
-            method = "Pause" if state and state[0] == "playing" else "Play"
-        getattr(player, method)()
-
-    def _transport(self):
-        """Path of the active A2DP transport under this player's device, or None."""
-        if not self.path:
-            return None
-        device = self.path.rsplit("/", 1)[0]
-        objects = dbus.Interface(self.bus.get_object("org.bluez", "/"),
-                                 "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
-        for path, ifaces in objects.items():
-            if BLUEZ_TRANSPORT in ifaces and path.startswith(device + "/"):
-                return path
-        return None
-
-    def volume(self):
-        """Phone's absolute volume, 0-100 (None if it doesn't support absolute volume)."""
-        path = self._transport()
-        if not path:
-            return None
-        props = dbus.Interface(self.bus.get_object("org.bluez", path), PROPS)
-        try:
-            return round(int(props.Get(BLUEZ_TRANSPORT, "Volume")) * 100 / 127)
-        except dbus.DBusException:
-            return None
-
-    def change_volume(self, up):
-        # AVRCP absolute volume: BlueZ notifies the phone, which moves its slider.
-        path = self._transport()
-        if not path:
-            return
-        props = dbus.Interface(self.bus.get_object("org.bluez", path), PROPS)
-        level = int(props.Get(BLUEZ_TRANSPORT, "Volume")) + (BT_VOLUME_STEP if up else -BT_VOLUME_STEP)
-        props.Set(BLUEZ_TRANSPORT, "Volume", dbus.UInt16(max(0, min(127, level))))
 
 
 # --- key images --------------------------------------------------------------
@@ -195,7 +91,22 @@ def draw_text(size, big, small=None, color=FG):
     return img
 
 
-def draw_scope_mode(size, mode):
+def scope_colours():
+    """(bright, dim) key colours matching the scope's phosphor colour setting."""
+    try:
+        with open(SETTINGS) as f:
+            name = json.load(f).get("colour", "green")
+    except (OSError, ValueError, AttributeError):
+        name = "green"
+    hexa = PHOSPHORS.get(name, name if len(str(name)) == 6 else PHOSPHORS["green"])
+    try:
+        fg = tuple(int(hexa[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        fg = FG
+    return fg, tuple(c * 2 // 5 for c in fg)
+
+
+def draw_scope_mode(size, mode, color=FG):
     """A tiny trace of what the scope is showing, over the mode's name."""
     img = blank(size)
     d = ImageDraw.Draw(img)
@@ -212,12 +123,20 @@ def draw_scope_mode(size, mode):
             return 0.9 * math.exp(-((u - 0.25) / 0.08) ** 2) + 0.55 * math.exp(-((u - 0.5) / 0.05) ** 2) + 0.35 * (1 - u)
         pts = [(x0 + (x1 - x0) * i / n, y1 - (y1 - y0) * min(1.0, level(i / n))) for i in range(n + 1)]
         label = "SPECTRUM"
-    else:
+    elif mode == "xy":
         pts = [(cx + rx * 0.8 * math.sin(3 * t), cy - ry * 0.95 * math.sin(2 * t))
                for t in (i / n * 2 * math.pi for i in range(n + 1))]
         label = "X-Y"
-    d.line(pts, fill=FG, width=2, joint="curve")
-    d.text((w / 2, h - 6), label, font=font(int(h * 0.16)), fill=FG, anchor="mb")
+    else:
+        # a meter: scale arc and needle from a pivot below
+        px, py, r = cx, y1 + ry * 0.4, ry * 1.5
+        arc = [(px + r * math.sin(a), py - r * math.cos(a)) for a in (math.radians(-48 + 96 * i / n) for i in range(n + 1))]
+        d.line(arc, fill=color, width=2, joint="curve")
+        a = math.radians(20)
+        pts = [(px + r * 0.3 * math.sin(a), py - r * 0.3 * math.cos(a)), (px + r * 1.05 * math.sin(a), py - r * 1.05 * math.cos(a))]
+        label = "VU"
+    d.line(pts, fill=color, width=2, joint="curve")
+    d.text((w / 2, h - 6), label, font=font(int(h * 0.16)), fill=color, anchor="mb")
     return img
 
 
@@ -237,6 +156,16 @@ def next_scope_mode():
     with open(tmp, "w") as f:
         f.write(mode + "\n")
     os.replace(tmp, SCOPE_MODE)
+
+
+def draw_logo(size, letters, color=FG):
+    """Two letters of the logo, outlined like the scope's vector drawing of it."""
+    img = blank(size)
+    d = ImageDraw.Draw(img)
+    w, h = size
+    d.text((w / 2, h / 2), letters, font=font(int(h * 0.62), LOGO_FONT), anchor="mm",
+           fill=BG, stroke_width=max(1, h // 36), stroke_fill=color)
+    return img
 
 
 def art_tiles(size, path):
@@ -264,20 +193,8 @@ class Controller:
         self.live = False          # a source is connected (volume keys go to it)
 
     def _pick_source(self):
-        """Prefer whatever is playing; otherwise stick with the last active source."""
-        states = [(src, src.state()) for src in self.sources]
-        for src, st in states:
-            if st and st[0] == "playing":
-                self.current = src
-                return src, st
-        for src, st in states:
-            if src is self.current and st:
-                return src, st
-        for src, st in states:
-            if st:
-                self.current = src
-                return src, st
-        return self.current, None
+        self.current, st = pick_source(self.sources, self.current)
+        return self.current, st
 
     def on_key(self, deck, key, pressed):
         if not pressed:
@@ -308,17 +225,18 @@ class Controller:
         status, art = st if st else ("stopped", None)
         live = st is not None and status != "stopped"
         self.live = live
-        color = FG if live else DIM
+        fg, dim = scope_colours()
+        color = fg if live else dim
         size = self.size
 
-        self._set(KEYS["prev"], ("prev", live), lambda: draw_icon(size, "prev", color))
+        self._set(KEYS["prev"], ("prev", color), lambda: draw_icon(size, "prev", color))
         play_kind = "pause" if status == "playing" else "play"
-        self._set(KEYS["play"], (play_kind, live), lambda: draw_icon(size, play_kind, color))
-        self._set(KEYS["next"], ("next", live), lambda: draw_icon(size, "next", color))
+        self._set(KEYS["play"], (play_kind, color), lambda: draw_icon(size, play_kind, color))
+        self._set(KEYS["next"], ("next", color), lambda: draw_icon(size, "next", color))
         mode = scope_mode()
-        self._set(KEYS["scope"], ("scope", mode), lambda: draw_scope_mode(size, mode))
-        self._set(KEYS["vol_down"], ("vol-", live), lambda: draw_text(size, "\u2212", "VOL", color))
-        self._set(KEYS["vol_up"], ("vol+", live), lambda: draw_text(size, "+", "VOL", color))
+        self._set(KEYS["scope"], ("scope", mode, fg), lambda: draw_scope_mode(size, mode, fg))
+        self._set(KEYS["vol_down"], ("vol-", color), lambda: draw_text(size, "\u2212", "VOL", color))
+        self._set(KEYS["vol_up"], ("vol+", color), lambda: draw_text(size, "+", "VOL", color))
 
         if self.tiles[0] != art:
             self.tiles = (art, art and art_tiles(size, art))
@@ -326,9 +244,8 @@ class Controller:
         for i, key in enumerate(ART_KEYS):
             if tiles:
                 self._set(key, ("art", art, i), lambda: tiles[i])
-            elif i == 4:                 # no cover: the source in the middle of the block
-                self._set(key, ("source", src.name, live),
-                          lambda: draw_text(size, "\u25cf" if live else "\u25cb", src.name, color))
+            elif 3 <= i <= 5:            # no cover: the logo across the middle row
+                self._set(key, ("logo", i, fg), lambda: draw_logo(size, LOGO[i - 3], fg))
             else:
                 self._set(key, ("blank",), lambda: blank(size))
 

@@ -32,7 +32,7 @@ for f in /usr/local/bin/shairport-sync /usr/local/bin/nqptp /opt/xanadu/app/xana
 	"/usr/lib/$arch/spa-0.2/bluez5/libspa-codec-bluez5-aac.so"; do
 	if ldd "$f" | grep -q 'not found'; then echo "missing libraries for $f" >&2; ldd "$f" >&2; exit 1; fi
 done
-python3 -c 'import dbus, PIL' || { echo "missing app Python modules" >&2; exit 1; }
+python3 -c 'import dbus, PIL, evdev' || { echo "missing app Python modules" >&2; exit 1; }
 /opt/xanadu/deck-venv/bin/python -c 'import StreamDeck' || { echo "missing StreamDeck module" >&2; exit 1; }
 
 # Read-only root: mount it under a RAM overlay from the initramfs (boot=overlay).

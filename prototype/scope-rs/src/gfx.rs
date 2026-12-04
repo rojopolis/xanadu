@@ -21,6 +21,7 @@ const VEC_INTRO: f32 = 2.0; // seconds to trace a new picture the first time
 const ART_IN: f64 = 0.4; // a new cover fades in over this long,
 const ART_HOLD: f64 = 3.0; // is shown alone until this point, then traced over and faded out
 const ART_OUT: f64 = 5.0;
+const ART_DISMISS: f64 = 0.8; // seconds to fade a cover out early
 const MARQUEE_PAUSE: f64 = 1.5; // a title too long to fit waits this long after the cover appears,
 const MARQUEE_SPEED: f64 = 60.0; // then scrolls at this many px/s,
 const MARQUEE_PERSIST: f32 = 25.0; // with a short phosphor decay (ms) so moving type doesn't smear
@@ -70,6 +71,7 @@ pub struct Renderer {
     h: i32,
     vec_origin: [f32; 2],
     vec_rect: Rect,
+    base_vector_intensity: f32,
     vec_box: f32,
     phos: Target,
     b4: [Target; 2],
@@ -94,6 +96,7 @@ pub struct Renderer {
     art: Option<NativeTexture>,
     art_fit: Rect,
     pub art_shown: f64, // when the current cover arrived
+    art_dismissed: Option<f64>, // when the cover was told to fade out early
     mq: Option<ScrollingTitle>,
     mq_rect: Rect,
     idle: (i32, f32), // burn-in saver effect and progress (see idle.rs)
@@ -268,10 +271,10 @@ impl Renderer {
 
             let vec_origin = [vec_rect[0] + (vec_rect[2] - vec_box) / 2.0, vec_rect[1] + (vec_rect[3] - vec_box) / 2.0];
             Ok(Renderer {
-                gl, s, w, h, vec_origin, vec_rect, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
+                base_vector_intensity: s.vector_intensity, gl, s, w, h, vec_origin, vec_rect, vec_box, phos, b4, b8, traces, overlays, mode: 0, blank, tri, empty,
                 p_decay, p_down, p_blur, p_comp, p_beam, p_vec,
                 points: None, vec_head: 0.0, vec_period: VEC_INTRO, vec_start: 0.0,
-                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, mq: None, mq_rect: [0.0; 4], idle: (0, 0.0), saver_tex, saver: None,
+                art: None, art_fit: [0.0, 0.0, 1.0, 1.0], art_shown: -1e9, art_dismissed: None, mq: None, mq_rect: [0.0; 4], idle: (0, 0.0), saver_tex, saver: None,
             })
         }
     }
@@ -289,6 +292,7 @@ impl Renderer {
                 gl.delete_texture(mq.points.tex);
             }
             let image = card.and_then(|c| c.image.as_ref());
+            self.art_dismissed = None;
             if let Some(img) = image {
                 self.art = Some(image_texture(gl, img, false));
                 self.art_fit = [self.vec_origin[0], self.vec_origin[1], img.width() as f32, img.height() as f32];
@@ -338,7 +342,20 @@ impl Renderer {
         let t = now - self.art_shown;
         let fade_in = (t / ART_IN).min(1.0);
         let out = ((t - ART_HOLD) / ART_OUT).clamp(0.0, 1.0);
-        (fade_in * (1.0 - out * out * (3.0 - 2.0 * out))) as f32
+        let early = self.art_dismissed.map_or(1.0, |d| 1.0 - ((now - d) / ART_DISMISS).clamp(0.0, 1.0));
+        (fade_in * (1.0 - out * out * (3.0 - 2.0 * out)) * early) as f32
+    }
+
+    /// Whether the beam has started (or would have started) tracing the current picture.
+    pub fn tracing(&self, now: f64) -> bool {
+        now >= self.vec_start
+    }
+
+    /// Fade the cover out now, quickly, instead of while it's traced (the game takes over).
+    pub fn dismiss_art(&mut self, now: f64) {
+        if self.art_dismissed.is_none() {
+            self.art_dismissed = Some(now);
+        }
     }
 
     unsafe fn pass(&self, prog: NativeProgram, t: Option<&Target>) {
@@ -361,6 +378,20 @@ impl Renderer {
     unsafe fn bind(&self, unit: u32, t: NativeTexture) {
         self.gl.active_texture(glow::TEXTURE0 + unit);
         self.gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    }
+
+    /// Phosphor colour (RGB 0-1).
+    pub fn set_tint(&mut self, tint: [f32; 3]) {
+        self.s.tint = tint;
+        unsafe {
+            self.gl.use_program(Some(self.p_comp));
+            u3f(&self.gl, self.p_comp, "tint", tint);
+        }
+    }
+
+    /// Vector display brightness, relative to the configured intensity.
+    pub fn set_brightness(&mut self, b: f32) {
+        self.s.vector_intensity = self.base_vector_intensity * b;
     }
 
     /// Which graticule to show (an index into the overlays given to new()).

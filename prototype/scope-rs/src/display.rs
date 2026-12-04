@@ -101,6 +101,12 @@ fn rotate_planes(card: &impl ControlDevice, crtc: crtc::Handle, rotation: u64) -
     Ok(())
 }
 
+impl Drop for Display {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl Display {
     pub fn open() -> Result<Display, String> {
         // The display controller is whichever card has a connected output (card1 on a Pi 5).
@@ -166,6 +172,16 @@ impl Display {
             glow::Context::from_loader_function(|name| {
                 self.egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _)
             })
+        }
+    }
+
+    /// Take our framebuffer off the display and free it ourselves, so the kernel doesn't
+    /// have to tear it down when we close (its clean-up path on exit can oops on vc4).
+    pub fn shutdown(&mut self) {
+        if let Some((bo, fb)) = self.front.take() {
+            let _ = self.gbm.set_crtc(self.crtc, None, (0, 0), &[], None);
+            let _ = self.gbm.destroy_framebuffer(fb);
+            drop(bo);
         }
     }
 

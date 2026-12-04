@@ -66,7 +66,8 @@ cp -r "$HERE/stage-xanadu" pi-gen/
 files=pi-gen/stage-xanadu/03-xanadu/files
 mkdir -p "$files/app"
 "$PROTO/scope-rs/build.sh"                  # the scope is Rust, built in a trixie container
-cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/deck/deck.py" "$PROTO/airplay/shairport-sync.conf" "$files/app/"
+cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/deck/deck.py" "$PROTO/deck/sources.py" "$PROTO/deck/knob.py" \
+  "$PROTO/airplay/shairport-sync.conf" "$files/app/"
 cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem
 
 cat > pi-gen/config <<EOF

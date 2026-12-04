@@ -10,12 +10,16 @@
 mod audio;
 mod card;
 mod clock;
+mod control;
 mod display;
+mod game;
 mod gfx;
 mod idle;
 mod mandala;
+mod menu;
 mod meta;
 mod scopes;
+mod settings;
 mod text;
 mod trace;
 
@@ -29,12 +33,23 @@ use card::{build_card, idle_path, update_logo, update_path, Card, Fonts};
 use gfx::{Rect, Renderer, Settings};
 use idle::{Effect, Idle, Timing};
 use clock::Clock;
+use control::{Cmd, Control};
+use game::Game;
 use mandala::Mandala;
+use menu::{Action, Current, Setting, Style, Ui};
+use settings::Prefs;
 use scopes::{Mode, Scopes, HISTORY};
-use trace::Path;
+use trace::{ordered_path, Path};
 
 const READY_FLAG: &str = "/tmp/xanadu-scope-ready"; // tells the boot splash the scope owns the display
 const SILENCE: f32 = 3e-4; // peak below which the input counts as quiet (about -70 dBFS)
+
+/// Set by SIGTERM/SIGINT: finish the frame (and its page flip), then exit cleanly.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[derive(Parser)]
 #[command(about = "Phosphor oscilloscope and vector-display visualizer for Xanadu")]
@@ -128,6 +143,15 @@ struct Args {
     /// clock screen saver: start each clock heading into a corner (to see it explode)
     #[arg(long)]
     clock_corner: bool,
+    /// Unix socket for the knob service [default: $XDG_RUNTIME_DIR/xanadu-scope.sock]
+    #[arg(long)]
+    control_socket: Option<String>,
+    /// settings chosen from the knob's menu [default: ~/.local/state/xanadu/settings.json]
+    #[arg(long)]
+    settings_file: Option<String>,
+    /// start the easter-egg game straight away and keep it going regardless of the track (testing)
+    #[arg(long)]
+    game: bool,
     /// mandala screen saver: always draw this kind (0 Flower of Life, 1 Sri Yantra,
     /// 2 Metatron's Cube, 3 phyllotaxis, 4 Islamic rosette, 5 pentagrams) (testing)
     #[arg(long)]
@@ -140,6 +164,39 @@ fn read_status(path: &str) -> Option<serde_json::Value> {
 
 fn mtime(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Lines for the menu's INFO page.
+fn info_lines(update: &Option<serde_json::Value>) -> Vec<String> {
+    let version = std::fs::read_to_string("/etc/xanadu-release")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VERSION=").map(str::to_string)))
+        .unwrap_or_else(|| "UNKNOWN".into());
+    let ip = std::process::Command::new("hostname")
+        .arg("-I")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string))
+        .unwrap_or_else(|| "NO NETWORK".into());
+    let upd = match update {
+        Some(u) => {
+            let state = u.get("state").and_then(|s| s.as_str()).unwrap_or("updating").to_uppercase();
+            let pct = (u.get("progress").and_then(|p| p.as_f64()).unwrap_or(0.0) * 100.0).round();
+            format!("UPDATE {state} {pct}%")
+        }
+        None => "NO UPDATE RUNNING".into(),
+    };
+    vec![format!("VERSION {version}"), format!("IP {ip}"), upd]
+}
+
+fn write_atomic(path: &str, text: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 fn cpu_time() -> f64 {
@@ -162,6 +219,10 @@ fn run(args: Args) -> Result<(), String> {
         tint: [hex(0), hex(2), hex(4)],
     };
 
+    unsafe {
+        libc::signal(libc::SIGTERM, on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
     let mut display = display::Display::open()?;
     std::fs::write(READY_FLAG, "").ok();
     let (w, h) = (display.width, display.height);
@@ -230,13 +291,34 @@ fn run(args: Args) -> Result<(), String> {
     };
     let timing = Timing { after: args.idle_after, dark: args.idle_dark, hold: args.idle_hold };
     let mut saver = Idle::new(timing, only, clock());
-    let savers: &[&str] = match args.screen_saver.as_str() {
-        "all" => &["mandala", "clock"],
-        "mandala" => &["mandala"],
-        "clock" => &["clock"],
-        "none" => &[],
-        other => return Err(format!("unknown screen saver {other}")),
+    if !["all", "mandala", "clock", "none"].contains(&args.screen_saver.as_str()) {
+        return Err(format!("unknown screen saver {}", args.screen_saver));
+    }
+
+    // Settings from the knob's menu, over the command line's.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let settings_file = args.settings_file.clone().unwrap_or_else(|| format!("{home}/.local/state/xanadu/settings.json"));
+    let defaults = Prefs {
+        saver: args.screen_saver.clone(), wait: Some(args.idle_after), colour: args.color.clone(), brightness: "medium".into(),
+        menu: "rainbow".into(),
     };
+    let mut prefs = Prefs::load(&settings_file, defaults);
+    let mut savers = prefs.savers();
+    renderer.set_tint(prefs.tint());
+    renderer.set_brightness(prefs.brightness());
+    scopes.set_intensity(args.intensity * prefs.brightness());
+    saver.set_after(prefs.wait.unwrap_or(f64::INFINITY));
+
+    let socket = args.control_socket.clone().unwrap_or_else(|| {
+        format!("{}/xanadu-scope.sock", std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
+    });
+    let mut control = Control::bind(&socket).map_err(|e| eprintln!("xanadu-scope: {socket}: {e} (no knob)")).ok();
+    let mut ui = Ui::new(fonts.clone(), Style::parse(&prefs.menu));
+    let (mut info, mut info_at) = (Vec::new(), -10.0);
+    let mut overlay_was = false;
+    let mut game: Option<Game> = None;
+    let mut game_for: Option<String> = None; // the track it was started for (once per play)
+    let mut last_sound = clock();
     let mut spell = 0usize; // dark spells so far, to take turns
     let mut mandala: Option<(u64, Mandala)> = None; // (which one, design)
     let mut clock_saver: Option<Clock> = None;
@@ -245,7 +327,7 @@ fn run(args: Args) -> Result<(), String> {
     let mut art_version = 0;
     let (mut frames, mut last) = (0u64, clock());
     let (mut stat_t, mut stat_n, mut stat_cpu) = (clock(), 0u32, 0.0);
-    loop {
+    while !STOP.load(std::sync::atomic::Ordering::Relaxed) {
         let now = clock();
         let dt = (now - last).min(0.1) as f32;
         last = now;
@@ -293,11 +375,116 @@ fn run(args: Args) -> Result<(), String> {
             }
         }
 
+        // The knob: menu commands, and settings applied as they're chosen.
+        let mut replies: Vec<&str> = Vec::new();
+        for cmd in control.as_mut().map_or(Vec::new(), |c| c.poll()) {
+            if let Some(g) = game.as_mut() {
+                // the knob plays the game: turn moves the paddle, click serves, hold quits
+                match cmd {
+                    Cmd::Turn(n) => g.turn(n),
+                    Cmd::Click => g.click(),
+                    Cmd::Back => game = None,
+                    _ => {}
+                }
+                if game.is_none() {
+                    replies.push("game off");
+                }
+                continue;
+            }
+            let (action, reply) = ui.command(cmd, now);
+            replies.extend(reply);
+            let Some(action) = action else { continue };
+            match action {
+                Action::Set(Setting::Mode, v) => {
+                    if let Some(m) = Mode::parse(v) {
+                        mode = m;
+                        renderer.set_mode(mode.index());
+                        write_atomic(&mode_file, &format!("{v}\n")); // the Stream Deck key follows
+                    }
+                }
+                Action::Set(Setting::Saver, v) => {
+                    prefs.saver = v.into();
+                    savers = prefs.savers();
+                }
+                Action::Set(Setting::Wait, v) => {
+                    prefs.wait = v.parse().ok();
+                    saver.set_after(prefs.wait.unwrap_or(f64::INFINITY));
+                }
+                Action::Set(Setting::Colour, v) => {
+                    prefs.colour = v.into();
+                    renderer.set_tint(prefs.tint());
+                }
+                Action::Set(Setting::Brightness, v) => {
+                    prefs.brightness = v.into();
+                    renderer.set_brightness(prefs.brightness());
+                    scopes.set_intensity(args.intensity * prefs.brightness());
+                }
+                Action::Set(Setting::MenuStyle, v) => {
+                    prefs.menu = v.into();
+                    ui.set_style(Style::parse(v));
+                }
+                Action::CheckUpdates => {
+                    let _ = std::process::Command::new("sudo")
+                        .args(["-n", "systemctl", "start", "--no-block", "xanadu-update.service"])
+                        .spawn();
+                }
+            }
+            if matches!(action, Action::Set(s, _) if s != Setting::Mode) {
+                prefs.save(&settings_file);
+            }
+        }
+        replies.extend(ui.tick(now));
+        if let Some(c) = control.as_mut() {
+            for r in replies {
+                c.send(r);
+            }
+        }
+        if ui.is_open() && now - info_at > 2.0 {
+            (info, info_at) = (info_lines(&update), now);
+        }
+        let mut overlay = ui.path(now, dt, &Current { mode, prefs: &prefs, info: &info }, vec_box, art_size);
+
         let samples = source.latest(HISTORY);
         let peak = samples[samples.len() - 4096..].iter().flatten().fold(0f32, |m, s| m.max(s.abs()));
-        let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some());
+
+        // Easter egg: Breakout while a track with "breakout" in its title plays.
+        if peak > SILENCE {
+            last_sound = now;
+        }
+        let title = if test_card.is_some() { args.title.clone() } else { meta.title() };
+        let egg = title.as_deref().is_some_and(game::wanted);
+        if !egg {
+            game_for = None;
+        }
+        let playing = now - last_sound < 2.0;
+        let mut game_started = false;
+        // The game comes in where the cover would be traced: after the cover has shown.
+        if game.is_none() && ((egg && playing && game_for != title && renderer.tracing(now)) || (args.game && game_for.is_none())) {
+            renderer.dismiss_art(now);
+            game = Some(Game::new(fonts.clone(), vec_box, art_size, now));
+            game_for = title.clone().or(Some(String::new()));
+            game_started = true;
+            ui.command(Cmd::Back, now); // close the menu if it was open
+            if let Some(c) = control.as_mut() {
+                c.send("menu closed");
+                c.send("game on");
+            }
+        }
+        if let Some(g) = game.as_mut() {
+            let track_over = !args.game && (!egg || !playing);
+            if track_over || !g.update(now, dt) {
+                game = None;
+                if let Some(c) = control.as_mut() {
+                    c.send("game off");
+                }
+            } else {
+                overlay = ordered_path(&g.strokes(now)).map(|p| (p, game_started));
+            }
+        }
+        let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some() || overlay.is_some());
         renderer.set_idle(effect, progress);
         let showing = mandala.is_some() || clock_saver.is_some();
+        let mut saver_drew = true;
         match saver.dark_time().filter(|_| !savers.is_empty()) {
             Some(t) if savers[spell % savers.len()] == "clock" => {
                 let mut restart = clock_saver.is_none();
@@ -347,8 +534,15 @@ fn run(args: Args) -> Result<(), String> {
                 spell += 1;
                 renderer.set_saver(None, false, false, 0.0, Effect::Dissolve, 0.0, None);
             }
+            None => saver_drew = false,
+        }
+        // The knob's overlays (menu, hold ring, volume) take the vector tube over.
+        match &overlay {
+            Some((path, restart)) => renderer.set_saver(Some(path), *restart, true, 0.0, Effect::Dissolve, 0.0, None),
+            None if overlay_was && !saver_drew => renderer.set_saver(None, false, false, 0.0, Effect::Dissolve, 0.0, None),
             None => {}
         }
+        overlay_was = overlay.is_some();
         let traces = (!saver.beams_off(now)).then(|| scopes.traces(mode, &samples, dt, renderer.keep(dt)));
         renderer.frame(traces.as_ref(), dt, now);
         frames += 1;
@@ -372,6 +566,8 @@ fn run(args: Args) -> Result<(), String> {
             (stat_t, stat_n, stat_cpu) = (now, 0, 0.0);
         }
     }
+    display.shutdown();
+    Ok(())
 }
 
 fn main() {

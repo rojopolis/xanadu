@@ -99,6 +99,11 @@ impl Idle {
         (self.effect, self.progress as f32)
     }
 
+    /// Seconds of quiet before the first effect (infinite: never).
+    pub fn set_after(&mut self, after: f64) {
+        self.timing.after = after;
+    }
+
     /// Seconds into the current dark spell, while the picture is gone.
     pub fn dark_time(&self) -> Option<f64> {
         self.dark

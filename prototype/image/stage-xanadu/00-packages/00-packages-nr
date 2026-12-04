@@ -1,7 +1,7 @@
 pipewire pipewire-pulse pipewire-alsa wireplumber libspa-0.2-bluetooth pulseaudio-utils dbus-user-session
 bluez bluez-tools
 avahi-daemon
-python3-dbus python3-pil python3-venv
+python3-dbus python3-pil python3-venv python3-evdev
 libhidapi-libusb0 fonts-dejavu-core fonts-freefont-ttf
 libegl1 libegl-mesa0 libgbm1 libgles2 libgl1-mesa-dri libdrm2
 libfdk-aac2

@@ -1,7 +1,8 @@
 //! What the two side tubes show: the waveform (time on x), the spectrum (log frequency on
-//! x, level on y, like a swept analyzer), or X-Y views of the stereo pair (a goniometer on
-//! the left, a classic L/R Lissajous on the right). Each mode builds a beam trace per tube
-//! in screen px and has its own graticule.
+//! x, level on y, like a swept analyzer), X-Y views of the stereo pair (a goniometer on
+//! the left, a classic L/R Lissajous on the right), or a VU meter per channel (the scale
+//! printed on the glass, the needle drawn by the beam). Each mode builds a beam trace per
+//! tube in screen px and has its own graticule.
 
 use std::sync::Arc;
 
@@ -25,6 +26,15 @@ const DB_RANGE: f32 = 80.0; // 8 divisions of 10 dB below the top line (0 dB)
 const TILT: f32 = 3.0; // dB/octave about 1 kHz, so typical music reads roughly level
 const DECAY: f32 = 30.0; // dB/s that a spectrum peak falls back
 const MARGIN: f32 = 6.0; // px kept clear at the top and bottom of a tube
+// VU meter: 0 VU is -14 dBFS RMS and sits at 70.8% of full deflection (+3 VU at 100%), as
+// on a real meter's scale. The needle is a damped spring: ~300 ms to reach a step, with a
+// slight overshoot.
+const VU_REF: f32 = 0.2; // RMS at 0 VU
+const VU_SWEEP: f32 = 48.0; // degrees either side of upright
+const VU_OMEGA: f32 = 20.0;
+const VU_DAMPING: f32 = 0.8;
+const VU_PIN: f32 = 1.06; // the needle stops here (just past +3)
+const NEEDLE_POINTS: usize = 64;
 const XY_GAIN: f32 = 0.5; // of the waveform gain: full scale reaches the edge of the square
 const XY_ENERGY: f32 = 0.4; // the figure retraces itself many times a frame; keep it from saturating
 
@@ -33,16 +43,18 @@ pub enum Mode {
     Waveform,
     Spectrum,
     Xy,
+    Vu,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Waveform, Mode::Spectrum, Mode::Xy];
+    pub const ALL: [Mode; 4] = [Mode::Waveform, Mode::Spectrum, Mode::Xy, Mode::Vu];
 
     pub fn parse(s: &str) -> Option<Mode> {
         match s.trim() {
             "waveform" => Some(Mode::Waveform),
             "spectrum" => Some(Mode::Spectrum),
             "xy" => Some(Mode::Xy),
+            "vu" => Some(Mode::Vu),
             _ => None,
         }
     }
@@ -66,6 +78,22 @@ pub struct Scopes {
     window: Vec<f32>,
     norm: f32,              // dB that makes a full-scale sine read 0 dB
     level: [Vec<f32>; 2],   // displayed spectrum (dB) per point, with peak decay
+    needle: [(f32, f32); 2], // VU needles: deflection (0-1, +3 VU = 1) and speed
+}
+
+/// A VU meter's geometry in its tube: the needle's pivot (below the tube) and scale radius.
+fn vu_geometry(r: &Rect) -> (crate::trace::Pt, f32) {
+    ([r[0] + r[2] * 0.5, r[1] + r[3] * 1.12], r[3] * 0.86)
+}
+
+/// Needle angle (radians from upright) for a deflection.
+fn vu_angle(d: f32) -> f32 {
+    (-VU_SWEEP + 2.0 * VU_SWEEP * d).to_radians()
+}
+
+/// Deflection for a VU reading.
+fn vu_deflection(vu: f32) -> f32 {
+    0.708 * 10f32.powf(vu / 20.0)
 }
 
 fn x_of(f: f32, r: &Rect) -> f32 {
@@ -84,7 +112,11 @@ impl Scopes {
             .collect();
         let norm = -20.0 * (window.iter().sum::<f32>() / 2.0).log10();
         let floor = vec![-DB_RANGE - 20.0; SPECTRUM_POINTS];
-        Scopes { panels, gain, intensity, fft, window, norm, level: [floor.clone(), floor] }
+        Scopes { panels, gain, intensity, fft, window, norm, level: [floor.clone(), floor], needle: [(0.0, 0.0); 2] }
+    }
+
+    pub fn set_intensity(&mut self, intensity: f32) {
+        self.intensity = intensity;
     }
 
     /// `samples`: the latest HISTORY stereo frames; `keep`: this frame's phosphor retention.
@@ -93,6 +125,7 @@ impl Scopes {
             Mode::Waveform => self.waveform(samples, keep),
             Mode::Spectrum => self.spectrum(samples, dt, keep),
             Mode::Xy => self.xy(samples, keep),
+            Mode::Vu => self.vu(samples, dt, keep),
         }
     }
 
@@ -152,6 +185,42 @@ impl Scopes {
             tubes[ch] = pts;
         }
         let step = self.panels[0][2] / (SPECTRUM_POINTS - 1) as f32;
+        Traces { tubes, energy: self.intensity * step * (1.0 - keep) }
+    }
+
+    fn vu(&mut self, samples: &[[f32; 2]], dt: f32, keep: f32) -> Traces {
+        let n = ((dt * RATE as f32) as usize).clamp(256, samples.len());
+        let recent = &samples[samples.len() - n..];
+        let mut tubes: [Vec<[f32; 2]>; 2] = Default::default();
+        let mut len = 0.0;
+        for ch in 0..2 {
+            let rms = (recent.iter().map(|s| s[ch] * s[ch]).sum::<f32>() / n as f32).sqrt();
+            let target = (rms / VU_REF * 0.708).min(VU_PIN * 1.5);
+            let (mut d, mut v) = self.needle[ch];
+            let steps = (dt / 0.002).ceil().max(1.0) as usize;
+            let h = dt / steps as f32;
+            for _ in 0..steps {
+                v += (VU_OMEGA * VU_OMEGA * (target - d) - 2.0 * VU_DAMPING * VU_OMEGA * v) * h;
+                d += v * h;
+                if d > VU_PIN {
+                    (d, v) = (VU_PIN, -0.3 * v.abs()); // hits the stop
+                } else if d < 0.0 {
+                    (d, v) = (0.0, 0.0);
+                }
+            }
+            self.needle[ch] = (d, v);
+            let (pivot, radius) = vu_geometry(&self.panels[ch]);
+            let a = vu_angle(d);
+            let (r0, r1) = (radius * 0.36, radius * 1.03);
+            len = r1 - r0;
+            tubes[ch] = (0..NEEDLE_POINTS)
+                .map(|i| {
+                    let r = r0 + (r1 - r0) * i as f32 / (NEEDLE_POINTS - 1) as f32;
+                    [pivot[0] + r * a.sin(), pivot[1] - r * a.cos()]
+                })
+                .collect();
+        }
+        let step = len / (NEEDLE_POINTS - 1) as f32;
         Traces { tubes, energy: self.intensity * step * (1.0 - keep) }
     }
 
@@ -285,6 +354,45 @@ pub fn overlay(mode: Mode, w: u32, h: u32, panels: &[Rect; 2], font: &Font, smal
                 for (i, t) in [(2, "-20"), (4, "-40"), (6, "-60")] {
                     c.label(t, small, x0 + pw - 40, (top + span * i as f32 / 8.0).round() as i64 + 2, false);
                 }
+                c.label(["L", "R"][k], font, x0 + 24, y0 + 18, false);
+            }
+            Mode::Vu => {
+                // the meter face: scale arc, red zone from 0 to +3, ticks and numbers
+                let (pivot, radius) = vu_geometry(r);
+                let at = |d: f32, rad: f32| {
+                    let a = vu_angle(d);
+                    (pivot[0] + rad * a.sin(), pivot[1] - rad * a.cos())
+                };
+                let arc = |c: &mut Canvas, d0: f32, d1: f32, rad: f32, v: u8| {
+                    let n = 120;
+                    for i in 0..n {
+                        let (t0, t1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+                        c.line(at(d0 + (d1 - d0) * t0, rad), at(d0 + (d1 - d0) * t1, rad), v);
+                    }
+                };
+                arc(&mut c, 0.0, 1.0, radius, 170);
+                let zero = vu_deflection(0.0);
+                for k in 1..=4 {
+                    arc(&mut c, zero, 1.0, radius + k as f32 * 2.5, 255); // the "red" zone, as a heavy band
+                }
+                let marks: [(f32, &str); 11] = [(-20.0, "20"), (-10.0, "10"), (-7.0, "7"), (-5.0, "5"), (-3.0, "3"), (-2.0, "2"),
+                                                (-1.0, "1"), (0.0, "0"), (1.0, "1"), (2.0, "2"), (3.0, "3")];
+                for (vu, text) in marks {
+                    let d = vu_deflection(vu);
+                    c.line(at(d, radius), at(d, radius + 16.0), 255);
+                    let (lx, ly) = at(d, radius + 34.0);
+                    c.label(text, small, lx.round() as i64, ly.round() as i64 - 9, true);
+                }
+                for i in 0..=10 {
+                    // percent ticks inside the arc
+                    let d = i as f32 / 10.0;
+                    c.line(at(d, radius - 8.0), at(d, radius), 150);
+                }
+                let (lx, ly) = at(0.04, radius + 34.0);
+                c.label("-", small, lx.round() as i64 - 18, ly.round() as i64 - 9, true);
+                let (rx, ry) = at(1.0, radius + 34.0);
+                c.label("+", small, rx.round() as i64 + 16, ry.round() as i64 - 9, true);
+                c.label("VU", font, (r[0] + r[2] * 0.5) as i64, (r[1] + r[3] * 0.62) as i64, true);
                 c.label(["L", "R"][k], font, x0 + 24, y0 + 18, false);
             }
             Mode::Xy => {

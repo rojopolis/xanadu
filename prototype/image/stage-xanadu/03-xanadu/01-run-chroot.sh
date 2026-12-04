@@ -21,7 +21,7 @@ set_opt Policy AutoEnable true
 systemctl enable xanadu-bt-agent
 
 # The audio stack and app run in xanadu's user manager, started at boot by lingering.
-systemctl --global enable xanadu-airplay.service xanadu-scope.service xanadu-deck.service
+systemctl --global enable xanadu-airplay.service xanadu-scope.service xanadu-deck.service xanadu-knob.service
 install -d /var/lib/systemd/linger
 touch /var/lib/systemd/linger/xanadu
 install -d -o xanadu -g xanadu /home/xanadu/.local /home/xanadu/.local/state

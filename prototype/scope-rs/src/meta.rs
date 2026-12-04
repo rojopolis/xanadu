@@ -27,6 +27,7 @@ struct Track {
 pub struct Latest {
     pub card: Option<Arc<Card>>,
     pub version: u64, // bumped whenever the card changes
+    pub title: Option<String>,
 }
 
 pub struct Metadata {
@@ -64,12 +65,18 @@ impl Metadata {
                     .then(|| Arc::new(build_card(pict.as_ref(), title.as_deref(), size, &fonts.title)));
                 let mut l = out.lock().unwrap();
                 l.card = card;
+                l.title = title;
                 l.version += 1;
             }
         });
 
         std::thread::spawn(move || follow(&pipe, &dump, &track, &tx));
         Metadata { latest }
+    }
+
+    /// The current track's title, if any.
+    pub fn title(&self) -> Option<String> {
+        self.latest.lock().unwrap().title.clone()
     }
 
     pub fn latest(&self) -> (Option<Arc<Card>>, u64) {
