@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Xanadu appliance with pi-gen (Raspberry Pi OS Lite, trixie, arm64): an A/B SD-card
 # image (16 GB card or larger) plus a signed RAUC bundle for over-the-air updates.
-# Run on an arm64 Debian/Ubuntu host with sudo and Docker (the scope is compiled in a container):
+# Run on an arm64 Debian/Ubuntu host with sudo and Docker (the Rust programs are compiled in containers):
 #     prototype/image/build.sh
 #
 # Settings (environment):
@@ -65,13 +65,16 @@ fi
 cp -r "$HERE/stage-xanadu" pi-gen/
 files=pi-gen/stage-xanadu/03-xanadu/files
 mkdir -p "$files/app"
-"$PROTO/scope-rs/build.sh"                  # the scope is Rust, built in a trixie container
+"$PROTO/scope-rs/build.sh"                  # the scope is Rust, built in a trixie container,
+"$PROTO/controls-rs/build.sh"               # as are the controls, updater and boot splash,
 "$PROTO/knob-fw/build.sh"                   # and the knob's Pico 2 firmware
 install -D -m 644 "$PROTO/knob-fw/out/xanadu-knob.uf2" "$files/knob/xanadu-knob.uf2"
 install -m 644 "$PROTO/knob-fw/out/xanadu-knob.version" "$files/knob/"
 cp "$PROTO/knob-fw/flash.sh" "$files/knob-flash"
-cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/deck/deck.py" "$PROTO/deck/sources.py" "$PROTO/deck/knob.py" \
+cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/controls-rs/out/xanadu-deck" "$PROTO/controls-rs/out/xanadu-knob" \
   "$PROTO/airplay/shairport-sync.conf" "$files/app/"
+cp "$PROTO/controls-rs/out/xanadu-splash" "$files/"
+cp "$PROTO/controls-rs/out/xanadu-update" pi-gen/stage-xanadu/05-ota/files/
 cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem
 
 cat > pi-gen/config <<EOF

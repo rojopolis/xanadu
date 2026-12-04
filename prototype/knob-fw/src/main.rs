@@ -1,7 +1,7 @@
 //! The Xanadu knob on a Pico 2: a Grayhill 62A optical encoder (5 V push-pull quadrature,
 //! one state change per detent, 16 detents a turn) and its push switch, presented to the
 //! Pi as a USB HID dial with one button. On Linux that's an input device with REL_DIAL
-//! (one step per detent, clockwise positive) and BTN_0, which knob.py reads.
+//! (one step per detent, clockwise positive) and BTN_0, which xanadu-knob reads.
 //!
 //! Wiring (RP2350 GPIOs are 5 V tolerant while the Pico is powered, so the encoder's
 //! outputs connect directly):

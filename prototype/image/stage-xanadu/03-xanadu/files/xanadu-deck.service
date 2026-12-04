@@ -3,7 +3,7 @@ Description=Xanadu Stream Deck controls
 After=pipewire-pulse.service xanadu-airplay.service
 
 [Service]
-ExecStart=/opt/xanadu/deck-venv/bin/python /opt/xanadu/app/deck.py
+ExecStart=/opt/xanadu/app/xanadu-deck
 Restart=on-failure
 RestartSec=2
 

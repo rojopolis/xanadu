@@ -3,8 +3,7 @@ Description=Xanadu knob (rotary encoder): volume, playback and the settings menu
 After=pipewire-pulse.service xanadu-airplay.service xanadu-scope.service
 
 [Service]
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 /opt/xanadu/app/knob.py
+ExecStart=/opt/xanadu/app/xanadu-knob
 Restart=always
 RestartSec=2
 

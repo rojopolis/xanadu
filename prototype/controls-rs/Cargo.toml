@@ -1,0 +1,27 @@
+[package]
+name = "xanadu-controls"
+version = "0.1.0"
+edition = "2021"
+description = "Xanadu's controls and system helpers: Stream Deck, knob, updater and boot splash"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+clap = { version = "4", features = ["derive"] }
+elgato-streamdeck = "0.14"
+hidapi = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+serde_json = "1"
+tiny-skia = "0.11"
+ureq = "3"
+zbus = "5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4
+
+[lib]
+doctest = false

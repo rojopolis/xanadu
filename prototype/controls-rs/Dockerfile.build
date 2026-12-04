@@ -1,0 +1,4 @@
+# Build environment matching the appliance image (Debian trixie, arm64).
+FROM rust:slim-trixie
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libudev-dev \
+    && rm -rf /var/lib/apt/lists/*

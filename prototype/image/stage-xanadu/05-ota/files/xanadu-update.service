@@ -5,8 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# Log progress as it happens (the check can wait a long time for silence).
-Environment=PYTHONUNBUFFERED=1
 # Download and install alongside playback without starving it.
 Nice=19
 IOSchedulingClass=idle
