@@ -14,7 +14,7 @@ systemctl disable apt-daily.timer apt-daily-upgrade.timer man-db.timer 2>/dev/nu
 # Drop the build tools, keeping the shared libraries the hand-built binaries link against.
 arch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 for f in /usr/local/bin/shairport-sync /usr/local/bin/nqptp /opt/xanadu/app/xanadu-{scope,deck,knob} \
-	/usr/local/lib/xanadu/xanadu-{update,splash} \
+	/usr/local/lib/xanadu/xanadu-{update,splash,wifi} \
 	"/usr/lib/$arch/spa-0.2/bluez5/libspa-codec-bluez5-aac.so"; do
 	ldd "$f" | awk '/=> \// {print $3}'
 done | sort -u | xargs -r realpath | xargs -r dpkg -S 2>/dev/null | cut -d: -f1 | sort -u | xargs -r apt-mark manual
@@ -30,7 +30,7 @@ apt-get purge -y build-essential git autoconf automake libtool pkg-config meson 
 apt-get autoremove --purge -y
 apt-get clean
 for f in /usr/local/bin/shairport-sync /usr/local/bin/nqptp /opt/xanadu/app/xanadu-{scope,deck,knob} \
-	/usr/local/lib/xanadu/xanadu-{update,splash} \
+	/usr/local/lib/xanadu/xanadu-{update,splash,wifi} \
 	"/usr/lib/$arch/spa-0.2/bluez5/libspa-codec-bluez5-aac.so"; do
 	if ldd "$f" | grep -q 'not found'; then echo "missing libraries for $f" >&2; ldd "$f" >&2; exit 1; fi
 done

@@ -28,3 +28,4 @@ install -d -o xanadu -g xanadu /home/xanadu/.local /home/xanadu/.local/state
 # reveals left to right.
 /usr/local/lib/xanadu/xanadu-splash --prepare /opt/xanadu/splash.png /opt/xanadu/splash-full.png /opt/xanadu
 systemctl enable xanadu-splash
+systemctl enable xanadu-wifi

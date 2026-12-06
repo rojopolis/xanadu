@@ -5,10 +5,12 @@
 //! vector display: the current AirPlay album art (from shairport-sync's metadata pipe)
 //! appears as a picture, then the beam traces its contour lines over it while the picture
 //! fades, leaving only the vector drawing. During an OTA update the idle tube shows its
-//! progress.
+//! progress, and while the Wi-Fi setup hotspot is open, how to join it.
 
 mod audio;
 mod card;
+mod blackhole;
+mod chaos;
 mod clock;
 mod control;
 mod display;
@@ -18,15 +20,22 @@ mod idle;
 mod mandala;
 mod menu;
 mod meta;
+mod particles;
+mod physics;
+mod quantum;
 mod scopes;
 mod settings;
+mod space;
 mod text;
 mod trace;
+mod waves;
+mod wifi;
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use clap::Parser;
+use serde_json::json;
 
 use audio::{Capture, Demo, Source};
 use card::{build_card, idle_path, update_logo, update_path, Card, Fonts};
@@ -136,8 +145,9 @@ struct Args {
     /// instead of taking turns
     #[arg(long)]
     idle_effect: Option<String>,
-    /// screen saver while the picture is gone: mandala, clock, all (taking turns each dark
-    /// spell), or none (dark)
+    /// screen saver while the picture is gone: mandala, clock, a physics one (blackhole,
+    /// threebody, rosette, galaxies, pulsar, lorenz, pendulum, chladni, fields, waves, bubble,
+    /// cloud, orbitals, bohr), all (taking turns each dark spell), or none (dark)
     #[arg(long, default_value = "all")]
     screen_saver: String,
     /// clock screen saver: start each clock heading into a corner (to see it explode)
@@ -166,18 +176,22 @@ fn mtime(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// The device's first IP address, if it has one.
+fn ip_address() -> Option<String> {
+    std::process::Command::new("hostname")
+        .arg("-I")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string))
+}
+
 /// Lines for the menu's INFO page.
 fn info_lines(update: &Option<serde_json::Value>) -> Vec<String> {
     let version = std::fs::read_to_string("/etc/xanadu-release")
         .ok()
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VERSION=").map(str::to_string)))
         .unwrap_or_else(|| "UNKNOWN".into());
-    let ip = std::process::Command::new("hostname")
-        .arg("-I")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string))
-        .unwrap_or_else(|| "NO NETWORK".into());
+    let ip = ip_address().unwrap_or_else(|| "NO NETWORK".into());
     let upd = match update {
         Some(u) => {
             let state = u.get("state").and_then(|s| s.as_str()).unwrap_or("updating").to_uppercase();
@@ -256,10 +270,15 @@ fn run(args: Args) -> Result<(), String> {
     let mut update: Option<serde_json::Value> = None;
     let (mut update_mtime, mut update_checked) = (None, -1.0);
     let mut showing_art = false;
-    let idle_or_update = |update: &Option<serde_json::Value>| -> Option<Path> {
+    let mut wifi_state: Option<serde_json::Value> = None;
+    let (mut wifi_mtime, mut wifi_checked) = (None, -1.0);
+    let mut setup: Option<Path> = None; // how to join the Wi-Fi setup hotspot, while it's open
+    let wifi_client = wifi::Client::new();
+    // What the tube shows with no cover: an update's progress, Wi-Fi setup, or the logo.
+    let idle_or_update = |update: &Option<serde_json::Value>, setup: &Option<Path>| -> Option<Path> {
         match update {
             Some(u) => update_path(&logo, u, &fonts.title, vec_box),
-            None => None,
+            None => setup.clone(),
         }
     };
 
@@ -291,7 +310,7 @@ fn run(args: Args) -> Result<(), String> {
     };
     let timing = Timing { after: args.idle_after, dark: args.idle_dark, hold: args.idle_hold };
     let mut saver = Idle::new(timing, only, clock());
-    if !["all", "mandala", "clock", "none"].contains(&args.screen_saver.as_str()) {
+    if !["all", "mandala", "clock", "none"].contains(&args.screen_saver.as_str()) && !physics::names().any(|n| n == args.screen_saver) {
         return Err(format!("unknown screen saver {}", args.screen_saver));
     }
 
@@ -314,7 +333,7 @@ fn run(args: Args) -> Result<(), String> {
     });
     let mut control = Control::bind(&socket).map_err(|e| eprintln!("xanadu-scope: {socket}: {e} (no knob)")).ok();
     let mut ui = Ui::new(fonts.clone(), Style::parse(&prefs.menu));
-    let (mut info, mut info_at) = (Vec::new(), -10.0);
+    let (mut info, mut network, mut info_at) = (Vec::new(), Vec::new(), -10.0);
     let mut overlay_was = false;
     let mut game: Option<Game> = None;
     let mut game_for: Option<String> = None; // the track it was started for (once per play)
@@ -322,6 +341,7 @@ fn run(args: Args) -> Result<(), String> {
     let mut spell = 0usize; // dark spells so far, to take turns
     let mut mandala: Option<(u64, Mandala)> = None; // (which one, design)
     let mut clock_saver: Option<Clock> = None;
+    let mut sim: Option<Box<dyn physics::Sim>> = None;
     let mut seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_secs());
 
     let mut art_version = 0;
@@ -343,7 +363,7 @@ fn run(args: Args) -> Result<(), String> {
             if version != art_version {
                 art_version = version;
                 showing_art = card.is_some();
-                let fallback = idle_or_update(&update);
+                let fallback = idle_or_update(&update, &setup);
                 renderer.set_art(card.as_deref(), fallback.as_ref().or(idle.as_ref()), now);
             }
         }
@@ -356,10 +376,29 @@ fn run(args: Args) -> Result<(), String> {
                 update_mtime = m;
                 update = m.and_then(|_| read_status(&args.update_status));
                 if !showing_art {
-                    let p = idle_or_update(&update);
+                    let p = idle_or_update(&update, &setup);
                     renderer.set_path(p.as_ref().or(idle.as_ref()), false);
                 }
             }
+        }
+
+        if now - wifi_checked >= 0.5 {
+            wifi_checked = now;
+            let m = mtime(wifi::STATE);
+            if m != wifi_mtime {
+                wifi_mtime = m;
+                wifi_state = m.and_then(|_| read_status(wifi::STATE));
+                let was = setup.is_some();
+                setup = wifi_state.as_ref().filter(|_| wifi::hotspot(&wifi_state)).and_then(|s| wifi::setup_path(s, &fonts.title, vec_box));
+                if !showing_art && (was || setup.is_some()) {
+                    let p = idle_or_update(&update, &setup);
+                    renderer.set_path(p.as_ref().or(idle.as_ref()), false);
+                }
+                info_at = -10.0; // the NETWORK page follows straight away
+            }
+        }
+        for found in wifi_client.poll() {
+            ui.networks(found);
         }
 
         if now - mode_checked >= 0.1 {
@@ -394,6 +433,7 @@ fn run(args: Args) -> Result<(), String> {
             let (action, reply) = ui.command(cmd, now);
             replies.extend(reply);
             let Some(action) = action else { continue };
+            let save = matches!(action, Action::Set(s, _) if s != Setting::Mode);
             match action {
                 Action::Set(Setting::Mode, v) => {
                     if let Some(m) = Mode::parse(v) {
@@ -428,8 +468,12 @@ fn run(args: Args) -> Result<(), String> {
                         .args(["-n", "systemctl", "start", "--no-block", "xanadu-update.service"])
                         .spawn();
                 }
+                Action::WifiScan => wifi_client.send(json!({"cmd": "scan"})),
+                Action::WifiJoin(ssid, psk) => wifi_client.send(json!({"cmd": "connect", "ssid": ssid, "psk": psk})),
+                Action::WifiHotspot => wifi_client.send(json!({"cmd": "hotspot"})),
+                Action::WifiForget => wifi_client.send(json!({"cmd": "forget"})),
             }
-            if matches!(action, Action::Set(s, _) if s != Setting::Mode) {
+            if save {
                 prefs.save(&settings_file);
             }
         }
@@ -441,8 +485,9 @@ fn run(args: Args) -> Result<(), String> {
         }
         if ui.is_open() && now - info_at > 2.0 {
             (info, info_at) = (info_lines(&update), now);
+            network = wifi::lines(&wifi_state, ip_address());
         }
-        let mut overlay = ui.path(now, dt, &Current { mode, prefs: &prefs, info: &info }, vec_box, art_size);
+        let mut overlay = ui.path(now, dt, &Current { mode, prefs: &prefs, info: &info, network: &network }, vec_box, art_size);
 
         let samples = source.latest(HISTORY);
         let peak = samples[samples.len() - 4096..].iter().flatten().fold(0f32, |m, s| m.max(s.abs()));
@@ -481,9 +526,9 @@ fn run(args: Args) -> Result<(), String> {
                 overlay = ordered_path(&g.strokes(now)).map(|p| (p, game_started));
             }
         }
-        let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some() || overlay.is_some());
+        let (effect, progress) = saver.update(now, dt as f64, peak > SILENCE || update.is_some() || setup.is_some() || overlay.is_some());
         renderer.set_idle(effect, progress);
-        let showing = mandala.is_some() || clock_saver.is_some();
+        let showing = mandala.is_some() || clock_saver.is_some() || sim.is_some();
         let mut saver_drew = true;
         match saver.dark_time().filter(|_| !savers.is_empty()) {
             Some(t) if savers[spell % savers.len()] == "clock" => {
@@ -513,6 +558,16 @@ fn run(args: Args) -> Result<(), String> {
                     }
                 }
             }
+            Some(t) if physics::names().any(|n| n == savers[spell % savers.len()]) => {
+                let restart = sim.is_none();
+                if restart {
+                    seed += 1;
+                    sim = physics::make(savers[spell % savers.len()], seed);
+                }
+                let path = sim.as_mut().and_then(|s| s.frame(t as f32, vec_box));
+                let fade = ((t - (saver.dark_length() - mandala::FADE)) / mandala::FADE).clamp(0.0, 1.0) as f32;
+                renderer.set_saver(path.as_ref(), restart, true, physics::SKETCH, Effect::Dissolve, fade, None);
+            }
             Some(t) => {
                 // A few mandalas per dark spell, each dissolving as its turn ends.
                 let count = (saver.dark_length() / 40.0).round().max(1.0);
@@ -531,6 +586,7 @@ fn run(args: Args) -> Result<(), String> {
             None if showing => {
                 mandala = None;
                 clock_saver = None;
+                sim = None;
                 spell += 1;
                 renderer.set_saver(None, false, false, 0.0, Effect::Dissolve, 0.0, None);
             }

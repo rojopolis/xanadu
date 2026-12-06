@@ -18,3 +18,6 @@ install -m 644 files/61-xanadu-knob.rules "${ROOTFS_DIR}/etc/udev/rules.d/"
 install -m 644 files/splash.png files/splash-full.png "${ROOTFS_DIR}/opt/xanadu/"
 install -D -m 755 files/xanadu-splash "${ROOTFS_DIR}/usr/local/lib/xanadu/xanadu-splash"
 install -m 644 files/xanadu-splash.service "${ROOTFS_DIR}/etc/systemd/system/"
+# Wi-Fi setup: a hotspot and setup page when offline, and the NETWORK menu's backend.
+install -D -m 755 files/xanadu-wifi "${ROOTFS_DIR}/usr/local/lib/xanadu/xanadu-wifi"
+install -m 644 files/xanadu-wifi.service "${ROOTFS_DIR}/etc/systemd/system/"

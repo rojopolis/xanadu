@@ -2,7 +2,7 @@
 Description=Bind saved state from the Xanadu data partition
 After=local-fs.target
 RequiresMountsFor=/data
-Before=bluetooth.service user@1000.service
+Before=bluetooth.service NetworkManager.service user@1000.service
 
 [Service]
 Type=oneshot

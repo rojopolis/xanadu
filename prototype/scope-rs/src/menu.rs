@@ -7,6 +7,7 @@
 //! sit round a ring that turns to bring the selection to 12 o'clock, with the centre
 //! showing where you are, the selection and its value. Either way: turn to move, click to
 //! enter or apply, hold to go back (from the top, to close); it closes itself after a while.
+//! Typing (a Wi-Fi password) uses a ring of characters: turn to one, click to type it.
 
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use crate::card::{text_strokes, Fonts};
 use crate::control::Cmd;
+use crate::physics;
 use crate::scopes::Mode;
 use crate::settings::Prefs;
 use crate::trace::{ordered_path, Path, Pt, Stroke};
@@ -46,32 +48,55 @@ pub enum Setting {
     Brightness,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Set(Setting, &'static str),
     CheckUpdates,
+    WifiScan,
+    WifiJoin(String, String), // network, password
+    WifiHotspot,
+    WifiForget,
+}
+
+/// What an info page's centre shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    About,   // `Current::info`
+    Network, // `Current::network`
 }
 
 #[derive(Clone)]
 enum Node {
     Sub(Vec<Item>),
-    Info(Vec<Item>), // like Sub, with the centre showing `Current::info`
+    Info(Page, Vec<Item>), // like Sub, with the centre showing a page
     Set(Setting, &'static str),
     Run(Action),
+    Networks,           // the networks in range, found when entered
+    Join(String, bool), // one of them, and whether it needs a password
+    Rescan,
 }
 
 #[derive(Clone)]
 struct Item {
-    label: &'static str,
+    label: String,
     node: Node,
 }
 
-fn set(label: &'static str, s: Setting, v: &'static str) -> Item {
-    Item { label, node: Node::Set(s, v) }
+fn set(label: &str, s: Setting, v: &'static str) -> Item {
+    Item { label: label.into(), node: Node::Set(s, v) }
 }
 
-fn sub(label: &'static str, items: Vec<Item>) -> Item {
-    Item { label, node: Node::Sub(items) }
+fn sub(label: &str, items: Vec<Item>) -> Item {
+    Item { label: label.into(), node: Node::Sub(items) }
+}
+
+fn run(label: &str, a: Action) -> Item {
+    Item { label: label.into(), node: Node::Run(a) }
+}
+
+/// A submenu choosing among physics savers.
+fn group(label: &'static str, sims: &[(&'static str, &'static str)]) -> Item {
+    sub(label, sims.iter().map(|&(v, l)| set(l, Setting::Saver, v)).collect())
 }
 
 fn tree() -> Vec<Item> {
@@ -82,6 +107,11 @@ fn tree() -> Vec<Item> {
             set("TAKE TURNS", Saver, "all"),
             set("MANDALA", Saver, "mandala"),
             set("CLOCK", Saver, "clock"),
+            group("SPACE", &physics::SPACE),
+            group("CHAOS", &physics::CHAOS),
+            group("WAVES", &physics::WAVES),
+            group("PARTICLES", &physics::PARTICLES),
+            group("ATOMS", &physics::ATOMS),
             set("OFF", Saver, "none"),
             sub("WAIT", vec![set("1 MIN", Wait, "60"), set("5 MIN", Wait, "300"), set("15 MIN", Wait, "900"), set("NEVER", Wait, "never")]),
         ]),
@@ -90,7 +120,12 @@ fn tree() -> Vec<Item> {
             sub("BRIGHTNESS", vec![set("LOW", Brightness, "low"), set("MEDIUM", Brightness, "medium"), set("HIGH", Brightness, "high")]),
             sub("MENU", vec![set("RAINBOW", MenuStyle, "rainbow"), set("DIAL", MenuStyle, "dial")]),
         ]),
-        Item { label: "INFO", node: Node::Info(vec![Item { label: "CHECK UPDATES", node: Node::Run(Action::CheckUpdates) }]) },
+        Item { label: "NETWORK".into(), node: Node::Info(Page::Network, vec![
+            Item { label: "JOIN WI-FI".into(), node: Node::Networks },
+            run("PHONE SETUP", Action::WifiHotspot),
+            sub("FORGET WI-FI", vec![run("YES, FORGET", Action::WifiForget)]),
+        ]) },
+        Item { label: "INFO".into(), node: Node::Info(Page::About, vec![run("CHECK UPDATES", Action::CheckUpdates)]) },
     ]
 }
 
@@ -99,6 +134,16 @@ pub struct Current<'a> {
     pub mode: Mode,
     pub prefs: &'a Prefs,
     pub info: &'a [String],
+    pub network: &'a [String],
+}
+
+impl Current<'_> {
+    fn page(&self, p: Page) -> &[String] {
+        match p {
+            Page::About => self.info,
+            Page::Network => self.network,
+        }
+    }
 }
 
 fn value(s: Setting, cur: &Current) -> String {
@@ -127,7 +172,7 @@ fn summary(items: &[Item], cur: &Current) -> String {
     let mut parts: Vec<String> = Vec::new();
     for it in items {
         match &it.node {
-            Node::Set(..) if active(it, cur) => parts.push(it.label.into()),
+            Node::Set(..) if active(it, cur) => parts.push(it.label.clone()),
             Node::Sub(children) => {
                 let s = summary(children, cur);
                 if !s.is_empty() {
@@ -141,12 +186,93 @@ fn summary(items: &[Item], cur: &Current) -> String {
 }
 
 struct Level {
-    title: &'static str,
+    title: String,
     items: Vec<Item>,
-    info: bool,
+    info: Option<Page>,
+    networks: bool, // the list of networks in range
     selected: usize,
     pos: f32,      // displayed selection (eases towards `selected`)
     hl: (f32, f32), // rainbow highlight's angular extent (eases to the selection's)
+}
+
+impl Level {
+    fn new(title: &str, items: Vec<Item>) -> Level {
+        Level { title: title.into(), items, info: None, networks: false, selected: 0, pos: 0.0, hl: (0.0, 0.0) }
+    }
+}
+
+const SEARCHING: &str = "SEARCHING";
+const MOST_NETWORKS: usize = 8; // the strongest; more won't fit the rainbow legibly
+const TYPING_CLOSE: f64 = 90.0; // seconds without input before a half-typed password is dropped
+
+/// Character pages, each with the name its key shows on the page before.
+const PAGES: [(&str, &str); 4] = [
+    ("abc", "abcdefghijklmnopqrstuvwxyz"),
+    ("ABC", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+    ("123", "0123456789"),
+    ("#+=", "!@#$%&*?-_.,:;'\"/\\()[]{}<>=+^~`|"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Key {
+    Done,
+    Delete,
+    Page,
+    Space,
+    Char(char),
+}
+
+/// Typing a password: a ring of keys that turns to bring the selection to the pointer.
+struct Keyboard {
+    ssid: String,
+    typed: String,
+    page: usize,
+    selected: usize,
+    pos: f32,
+}
+
+impl Keyboard {
+    fn new(ssid: String) -> Keyboard {
+        Keyboard { ssid, typed: String::new(), page: 0, selected: 3, pos: 3.0 }
+    }
+
+    fn keys(&self) -> Vec<Key> {
+        let mut k = vec![Key::Done, Key::Delete, Key::Page];
+        if self.page == 2 {
+            k.push(Key::Space);
+        }
+        k.extend(PAGES[self.page].1.chars().map(Key::Char));
+        k
+    }
+
+    fn label(&self, k: Key) -> String {
+        match k {
+            Key::Done => "OK".into(),
+            Key::Delete => "DEL".into(),
+            Key::Page => PAGES[(self.page + 1) % PAGES.len()].0.into(),
+            Key::Space => "SPACE".into(),
+            Key::Char(c) => c.to_string(),
+        }
+    }
+
+    /// Press the selected key. Returns the password when done.
+    fn press(&mut self) -> Option<String> {
+        match self.keys()[self.selected] {
+            Key::Done => return Some(self.typed.clone()),
+            Key::Delete => {
+                self.typed.pop();
+            }
+            Key::Page => {
+                self.page = (self.page + 1) % PAGES.len();
+                let n = self.keys().len();
+                self.selected = self.selected.min(n - 1);
+                self.pos = self.pos.min(n as f32 - 1.0);
+            }
+            Key::Space => self.typed.push(' '),
+            Key::Char(c) => self.typed.push(c),
+        }
+        None
+    }
 }
 
 pub struct Ui {
@@ -161,6 +287,7 @@ pub struct Ui {
     flash: f64,
     hold: Option<f64>,
     volume: Option<(u32, f64)>,
+    keyboard: Option<Keyboard>,
     drawn: bool, // drew something last frame
 }
 
@@ -168,7 +295,7 @@ impl Ui {
     pub fn new(fonts: Arc<Fonts>, style: Style) -> Ui {
         Ui {
             fonts, style, text: HashMap::new(), masks: HashMap::new(), stack: Vec::new(), opened: 0.0, closing: None, last_input: 0.0, flash: -1.0,
-            hold: None, volume: None, drawn: false,
+            hold: None, volume: None, keyboard: None, drawn: false,
         }
     }
 
@@ -184,7 +311,8 @@ impl Ui {
     }
 
     fn open(&mut self, now: f64) {
-        self.stack = vec![Level { title: "MENU", items: tree(), info: false, selected: 0, pos: 0.0, hl: (0.0, 0.0) }];
+        self.stack = vec![Level::new("MENU", tree())];
+        self.keyboard = None;
         self.opened = now;
         self.closing = None;
         self.hold = None;
@@ -195,6 +323,26 @@ impl Ui {
     pub fn command(&mut self, cmd: Cmd, now: f64) -> (Option<Action>, Option<&'static str>) {
         self.last_input = now;
         let open = self.is_open();
+        if let (Some(kb), true) = (self.keyboard.as_mut(), open) {
+            match cmd {
+                Cmd::Turn(n) => kb.selected = (kb.selected as i32 + n).rem_euclid(kb.keys().len() as i32) as usize,
+                Cmd::Click => {
+                    self.flash = now;
+                    if let Some(psk) = kb.press() {
+                        // joining: back to the NETWORK page to watch it happen
+                        let ssid = std::mem::take(&mut kb.ssid);
+                        self.close_keyboard();
+                        if self.stack.last().is_some_and(|l| l.networks) {
+                            self.stack.pop();
+                        }
+                        return (Some(Action::WifiJoin(ssid, psk)), None);
+                    }
+                }
+                Cmd::Back => self.close_keyboard(),
+                _ => {}
+            }
+            return (None, None);
+        }
         match cmd {
             Cmd::Holding if !open => self.hold = Some(now),
             Cmd::Cancel => self.hold = None,
@@ -212,8 +360,23 @@ impl Ui {
                 let l = self.stack.last().unwrap();
                 let it = l.items[l.selected].clone();
                 match it.node {
-                    Node::Sub(items) => self.stack.push(Level { title: it.label, items, info: false, selected: 0, pos: 0.0, hl: (0.0, 0.0) }),
-                    Node::Info(items) => self.stack.push(Level { title: it.label, items, info: true, selected: 0, pos: 0.0, hl: (0.0, 0.0) }),
+                    Node::Sub(items) => self.stack.push(Level::new(&it.label, items)),
+                    Node::Info(page, items) => self.stack.push(Level { info: Some(page), ..Level::new(&it.label, items) }),
+                    Node::Networks => {
+                        self.stack.push(Level { networks: true, ..Level::new(&it.label, vec![Item { label: SEARCHING.into(), node: Node::Rescan }]) });
+                        return (Some(Action::WifiScan), None);
+                    }
+                    Node::Rescan => {
+                        let l = self.stack.last_mut().unwrap();
+                        (l.items, l.selected) = (vec![Item { label: SEARCHING.into(), node: Node::Rescan }], 0);
+                        return (Some(Action::WifiScan), None);
+                    }
+                    Node::Join(ssid, true) => self.keyboard = Some(Keyboard::new(ssid)),
+                    Node::Join(ssid, false) => {
+                        self.flash = now;
+                        self.stack.pop();
+                        return (Some(Action::WifiJoin(ssid, String::new())), None);
+                    }
                     Node::Set(s, v) => {
                         self.flash = now;
                         return (Some(Action::Set(s, v)), None);
@@ -237,9 +400,33 @@ impl Ui {
         (None, None)
     }
 
+    fn close_keyboard(&mut self) {
+        self.keyboard = None;
+        self.text.clear(); // don't keep the password's strokes about
+    }
+
+    /// The networks in range (or why there aren't any), for the list if it's showing.
+    pub fn networks(&mut self, found: Result<Vec<crate::wifi::Net>, String>) {
+        let Some(l) = self.stack.iter_mut().rev().find(|l| l.networks) else { return };
+        l.items = match found {
+            Ok(nets) if !nets.is_empty() => nets
+                .into_iter()
+                .take(MOST_NETWORKS)
+                .map(|n| Item { label: short(&n.ssid), node: Node::Join(n.ssid, n.secure) })
+                .collect(),
+            Ok(_) => vec![Item { label: "NONE FOUND".into(), node: Node::Rescan }],
+            Err(e) => vec![Item { label: e, node: Node::Rescan }],
+        };
+        l.selected = l.selected.min(l.items.len() - 1);
+        l.pos = l.pos.min(l.items.len() as f32 - 1.0);
+        l.hl = (0.0, 0.0);
+    }
+
     /// Housekeeping: close an idle menu. Returns a reply to send.
     pub fn tick(&mut self, now: f64) -> Option<&'static str> {
-        if self.is_open() && now - self.last_input > IDLE_CLOSE {
+        let wait = if self.keyboard.is_some() { TYPING_CLOSE } else { IDLE_CLOSE };
+        if self.is_open() && now - self.last_input > wait {
+            self.close_keyboard();
             self.closing = Some(now);
             return Some("menu closed");
         }
@@ -285,7 +472,9 @@ impl Ui {
                 None => ((now - self.opened) / OPEN).clamp(0.0, 1.0) as f32,
             };
             scale = scale * scale * (3.0 - 2.0 * scale);
-            if rainbow {
+            if self.keyboard.is_some() {
+                self.draw_keyboard(&mut out, now, dt, size);
+            } else if rainbow {
                 self.draw_rainbow(&mut out, now, dt, cur, size, &band);
             } else {
                 self.draw_menu(&mut out, now, dt, cur, size);
@@ -347,7 +536,7 @@ impl Ui {
             d += n as f32;
         }
         level.pos = (level.pos + d * (1.0 - (-dt * 12.0).exp())).rem_euclid(n as f32);
-        let (pos, selected, title, info) = (level.pos, level.selected, level.title, level.info);
+        let (pos, selected, title, info) = (level.pos, level.selected, level.title.clone(), level.info);
         let items = level.items.clone();
 
         // bezel, a tick per item, and the pointer at 12 o'clock
@@ -367,9 +556,9 @@ impl Ui {
             let a = -PI / 2.0 + (i as f32 - pos) * TAU / n as f32;
             let p = polar(c, a, ring);
             let (w, h) = (size * 0.24, size * 0.05);
-            self.label(out, it.label, p, w, h);
+            self.label(out, &it.label, p, w, h);
             if i == selected && flash {
-                self.label(out, it.label, p, w, h); // twice as bright for a moment
+                self.label(out, &it.label, p, w, h); // twice as bright for a moment
             }
             if active(it, cur) {
                 out.push(arc(polar(c, a, ring - size * 0.05), size * 0.01, 0.0, TAU));
@@ -378,26 +567,20 @@ impl Ui {
 
         // centre: where we are, the selection, its value (or the info page)
         let sel = &items[selected];
-        if info {
-            self.label(out, title, [c[0], c[1] - size * 0.15], size * 0.3, size * 0.045);
-            let lines: Vec<String> = cur.info.to_vec();
+        if let Some(page) = info {
+            self.label(out, &title, [c[0], c[1] - size * 0.15], size * 0.3, size * 0.045);
+            let lines: Vec<String> = cur.page(page).to_vec();
             for (k, line) in lines.iter().enumerate() {
                 self.label(out, line, [c[0], c[1] - size * 0.06 + k as f32 * size * 0.065], size * 0.5, size * 0.042);
             }
             return;
         }
-        self.label(out, title, [c[0], c[1] - size * 0.12], size * 0.3, size * 0.04);
-        self.label(out, sel.label, [c[0], c[1] - size * 0.02], size * 0.48, size * 0.085);
+        self.label(out, &title, [c[0], c[1] - size * 0.12], size * 0.3, size * 0.04);
+        self.label(out, &sel.label, [c[0], c[1] - size * 0.02], size * 0.48, size * 0.085);
         if flash {
-            self.label(out, sel.label, [c[0], c[1] - size * 0.02], size * 0.48, size * 0.085);
+            self.label(out, &sel.label, [c[0], c[1] - size * 0.02], size * 0.48, size * 0.085);
         }
-        let note = match &sel.node {
-            Node::Sub(children) => summary(children, cur),
-            Node::Set(..) if active(sel, cur) => "CURRENT".into(),
-            Node::Set(..) => "CLICK TO SET".into(),
-            Node::Info(_) => "VERSION · NETWORK".into(),
-            Node::Run(_) => "CLICK".into(),
-        };
+        let note = note(sel, cur);
         if !note.is_empty() {
             self.label(out, &note, [c[0], c[1] + size * 0.08], size * 0.5, size * 0.04);
         }
@@ -513,7 +696,7 @@ impl Ui {
         let pad = size * 0.05;
         let natural = |h: f32| -> Vec<f32> {
             items.iter().map(|it| {
-                let (w, fh) = font.size(it.label);
+                let (w, fh) = font.size(&it.label);
                 w as f32 * h / fh as f32
             }).collect()
         };
@@ -547,7 +730,7 @@ impl Ui {
 
     fn draw_rainbow(&mut self, out: &mut Vec<Stroke>, now: f64, dt: f32, cur: &Current, size: f32, band: &Band) {
         let level = self.stack.last_mut().unwrap();
-        let (selected, title, info) = (level.selected, level.title, level.info);
+        let (selected, title, info) = (level.selected, level.title.clone(), level.info);
         let items = level.items.clone();
         let slots = self.slots(&items, band, size);
 
@@ -578,7 +761,7 @@ impl Ui {
             a >= hl.0 && a <= hl.1
         };
         for (it, sl) in items.iter().zip(&slots) {
-            for st in self.text(it.label, sl.w, sl.h, false) {
+            for st in self.text(&it.label, sl.w, sl.h, false) {
                 let mut run: Stroke = Vec::new();
                 for p in st {
                     let q = sl.place(band, p);
@@ -601,7 +784,7 @@ impl Ui {
         }
 
         // the highlight: bright, with the letters under it knocked out
-        let masks: Vec<(Arc<image::RgbaImage>, &Slot)> = items.iter().zip(&slots).map(|(it, sl)| (self.coverage(it.label), sl)).collect();
+        let masks: Vec<(Arc<image::RgbaImage>, &Slot)> = items.iter().zip(&slots).map(|(it, sl)| (self.coverage(&it.label), sl)).collect();
         let dark = |a: f32, r: f32| {
             masks.iter().any(|(m, sl)| {
                 sl.local(band, a, r).is_some_and(|p| {
@@ -622,24 +805,85 @@ impl Ui {
         // above the apex: where we are and the selection's value (or the info page)
         let it = &items[selected];
         let top = band.apex_top();
-        if info {
-            for (k, line) in cur.info.to_vec().iter().rev().enumerate() {
+        if let Some(page) = info {
+            let lines = cur.page(page).to_vec();
+            for (k, line) in lines.iter().rev().enumerate() {
                 self.label(out, line, [size / 2.0, top - size * (0.05 + 0.055 * k as f32)], size * 0.5, size * 0.036);
             }
-            self.label(out, title, [size / 2.0, top - size * 0.23], size * 0.3, size * 0.03);
+            self.label(out, &title, [size / 2.0, top - size * (0.11 + 0.055 * lines.len() as f32)], size * 0.3, size * 0.03);
             return;
         }
-        let note = match &it.node {
-            Node::Sub(children) => summary(children, cur),
-            Node::Set(..) if active(it, cur) => "CURRENT".into(),
-            Node::Set(..) => "CLICK TO SET".into(),
-            Node::Info(_) => "VERSION · NETWORK".into(),
-            Node::Run(_) => "CLICK".into(),
-        };
-        self.label(out, title, [size / 2.0, top - size * 0.1], size * 0.3, size * 0.03);
+        let note = note(it, cur);
+        self.label(out, &title, [size / 2.0, top - size * 0.1], size * 0.3, size * 0.03);
         if !note.is_empty() {
             self.label(out, &note, [size / 2.0, top - size * 0.05], size * 0.6, size * 0.036);
         }
+    }
+}
+
+/// A network's name, shortened to fit the menu.
+fn short(name: &str) -> String {
+    const MOST: usize = 14;
+    if name.chars().count() <= MOST { name.into() } else { name.chars().take(MOST - 1).chain(['…']).collect() }
+}
+
+/// The line under the selection, saying what it is or does.
+fn note(it: &Item, cur: &Current) -> String {
+    match &it.node {
+        Node::Sub(children) => summary(children, cur),
+        Node::Set(..) if active(it, cur) => "CURRENT".into(),
+        Node::Set(..) => "CLICK TO SET".into(),
+        Node::Info(Page::About, _) => "VERSION · UPDATES".into(),
+        Node::Info(Page::Network, _) => cur.network.first().cloned().unwrap_or_default(),
+        Node::Run(_) => "CLICK".into(),
+        Node::Networks => "CHOOSE A NETWORK".into(),
+        Node::Join(_, true) => "CLICK TO ENTER ITS PASSWORD".into(),
+        Node::Join(_, false) => "OPEN · CLICK TO JOIN".into(),
+        Node::Rescan if it.label == SEARCHING => String::new(),
+        Node::Rescan => "CLICK TO SEARCH AGAIN".into(),
+    }
+}
+
+impl Ui {
+    /// Typing a password: the keys round a ring that turns to bring the selection to the
+    /// pointer at 12 o'clock; in the middle, the network, what's typed and the selected key.
+    fn draw_keyboard(&mut self, out: &mut Vec<Stroke>, now: f64, dt: f32, size: f32) {
+        let c = [size / 2.0, size / 2.0];
+        let kb = self.keyboard.as_mut().unwrap();
+        let keys = kb.keys();
+        let n = keys.len();
+        let mut d = kb.selected as f32 - kb.pos;
+        if d > n as f32 / 2.0 {
+            d -= n as f32;
+        } else if d < -(n as f32) / 2.0 {
+            d += n as f32;
+        }
+        kb.pos = (kb.pos + d * (1.0 - (-dt * 14.0).exp())).rem_euclid(n as f32);
+        let (pos, selected) = (kb.pos, kb.selected);
+        let labels: Vec<String> = keys.iter().map(|&k| kb.label(k)).collect();
+        let tail: String = kb.typed.chars().rev().take(18).collect::<Vec<_>>().into_iter().rev().collect();
+        let (title, typed) = (format!("PASSWORD FOR {}", kb.ssid), format!("{tail}_"));
+
+        let bez = size * 0.47;
+        out.push(arc(c, bez, 0.0, TAU));
+        out.push(vec![[c[0] - size * 0.02, c[1] - bez - size * 0.035], [c[0], c[1] - bez + size * 0.005],
+                      [c[0] + size * 0.02, c[1] - bez - size * 0.035], [c[0] - size * 0.02, c[1] - bez - size * 0.035]]);
+        let ring = size * 0.405;
+        for (i, l) in labels.iter().enumerate() {
+            let a = -PI / 2.0 + (i as f32 - pos) * TAU / n as f32;
+            // a wide box, so every character is fitted to the same height and keeps its size
+            let (w, h) = if l.chars().count() == 1 { (size * 0.08, size * 0.045) } else { (size * 0.09, size * 0.03) };
+            self.label(out, l, polar(c, a, ring), w, h);
+        }
+        self.label(out, &title, [c[0], c[1] - size * 0.2], size * 0.5, size * 0.035);
+        self.label(out, &typed, [c[0], c[1] - size * 0.1], size * 0.56, size * 0.07);
+        let big = &labels[selected];
+        let w = if big.chars().count() == 1 { size * 0.1 } else { size * 0.26 };
+        self.label(out, big, [c[0], c[1] + size * 0.08], w, size * 0.12);
+        if now - self.flash < FLASH {
+            self.label(out, big, [c[0], c[1] + size * 0.08], w, size * 0.12);
+        }
+        self.label(out, "HOLD TO CANCEL", [c[0], c[1] + size * 0.23], size * 0.3, size * 0.028);
     }
 }
 

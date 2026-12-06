@@ -1,0 +1,14 @@
+[Unit]
+Description=Xanadu Wi-Fi setup: a hotspot and setup page when there's no network
+After=NetworkManager.service xanadu-persist.service
+Wants=NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/lib/xanadu/xanadu-wifi
+RuntimeDirectory=xanadu-wifi
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

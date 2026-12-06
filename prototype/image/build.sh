@@ -22,7 +22,9 @@
 #                       Devices only accept bundles signed by the cert baked into them, so
 #                       keep these: losing them means reflashing every card.
 #
-# Networking is wired Ethernet (DHCP); no WiFi is configured, so the image works anywhere.
+# Networking: Ethernet (DHCP), or Wi-Fi set up on the device itself. With neither, xanadu-wifi
+# opens a setup hotspot (name, password and QR code on the screen) with a page for choosing a
+# network; the knob's NETWORK menu can join one too. No network is baked into the image.
 # Output: $WORK/deploy/xanadu-<version>.img.xz and xanadu-<version>.raucb
 set -euo pipefail
 
@@ -73,7 +75,7 @@ install -m 644 "$PROTO/knob-fw/out/xanadu-knob.version" "$files/knob/"
 cp "$PROTO/knob-fw/flash.sh" "$files/knob-flash"
 cp "$PROTO/scope-rs/out/xanadu-scope" "$PROTO/controls-rs/out/xanadu-deck" "$PROTO/controls-rs/out/xanadu-knob" \
   "$PROTO/airplay/shairport-sync.conf" "$files/app/"
-cp "$PROTO/controls-rs/out/xanadu-splash" "$files/"
+cp "$PROTO/controls-rs/out/xanadu-splash" "$PROTO/controls-rs/out/xanadu-wifi" "$files/"
 cp "$PROTO/controls-rs/out/xanadu-update" pi-gen/stage-xanadu/05-ota/files/
 cp "$signing/cert.pem" pi-gen/stage-xanadu/05-ota/files/keyring.pem
 

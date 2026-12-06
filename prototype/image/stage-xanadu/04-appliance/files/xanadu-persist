@@ -10,3 +10,4 @@ bind() {  # bind <dir under /data> <target> <owner> <mode>
 }
 bind bluetooth /var/lib/bluetooth root:root 700          # pairings
 bind xanadu-state /home/xanadu/.local/state xanadu:xanadu 755   # WirePlumber's saved routes/volumes
+bind networkmanager /etc/NetworkManager/system-connections root:root 700   # Wi-Fi networks joined

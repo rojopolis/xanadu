@@ -10,6 +10,7 @@ pub const VEC_POINTS: usize = 24000; // most points in one vector-display frame
 pub const VEC_SPACING: f32 = 1.2; // px between beam points along a stroke (at least)
 
 /// Points of a looping beam path and their spacing (px).
+#[derive(Clone)]
 pub struct Path {
     pub points: Vec<Pt>,
     pub spacing: f32,

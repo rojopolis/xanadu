@@ -19,3 +19,4 @@ install -D -m 755 files/xanadu-ssh "${ROOTFS_DIR}/usr/local/lib/xanadu/xanadu-ss
 install -m 644 files/xanadu-ssh.service "${ROOTFS_DIR}/etc/systemd/system/"
 install -m 644 files/20-xanadu.conf "${ROOTFS_DIR}/etc/ssh/sshd_config.d/"
 install -m 755 files/overlay "${ROOTFS_DIR}/etc/initramfs-tools/scripts/overlay"
+install -m 644 files/xanadu-captive.conf "${ROOTFS_DIR}/etc/NetworkManager/dnsmasq-shared.d/"

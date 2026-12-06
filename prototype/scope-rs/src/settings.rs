@@ -10,7 +10,7 @@ pub const BRIGHTNESS: [(&str, f32); 3] = [("low", 0.6), ("medium", 1.0), ("high"
 
 #[derive(Clone, Debug)]
 pub struct Prefs {
-    pub saver: String,      // all, mandala, clock or none
+    pub saver: String,      // all, mandala, clock, one of physics::names(), or none
     pub wait: Option<f64>,  // seconds of silence before the burn-in saver; None = never
     pub colour: String,     // a COLOURS name, or a hex colour from the command line
     pub brightness: String, // a BRIGHTNESS name
@@ -61,11 +61,13 @@ impl Prefs {
     }
 
     pub fn savers(&self) -> Vec<&'static str> {
+        let all = || ["mandala", "clock"].into_iter().chain(crate::physics::names());
         match self.saver.as_str() {
-            "mandala" => vec!["mandala"],
-            "clock" => vec!["clock"],
             "none" => vec![],
-            _ => vec!["mandala", "clock"],
+            one => match all().find(|&n| n == one) {
+                Some(n) => vec![n],
+                None => all().collect(), // "all", or anything unknown
+            },
         }
     }
 }
