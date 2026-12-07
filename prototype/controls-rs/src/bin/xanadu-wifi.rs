@@ -214,7 +214,8 @@ impl Wifi {
         }
         self.write();
         let radio = self.radio.lock().unwrap();
-        let had_hotspot = self.hotspot_up();
+        let manual = self.state.lock().unwrap().hotspot.as_ref().map(|h| h.manual);
+        let had_hotspot = manual.is_some();
         if had_hotspot {
             self.close();
             thread::sleep(Duration::from_secs(2));
@@ -247,9 +248,9 @@ impl Wifi {
             s.joining = None;
             s.error = result.err().map(|why| format!("COULDN'T JOIN {ssid}: {why}"));
         }
-        // straight back to the hotspot if that left us offline, so the phone can try again
-        if !online() {
-            if let Err(e) = self.open(false) {
+        // straight back to the hotspot if the phone came from it or we're offline, to try again
+        if self.state.lock().unwrap().error.is_some() && (had_hotspot || !online()) {
+            if let Err(e) = self.open(manual.unwrap_or(false)) {
                 eprintln!("xanadu-wifi: hotspot: {e}");
             }
         }
@@ -437,8 +438,11 @@ fn portal(w: &Arc<Wifi>, mut stream: TcpStream) -> std::io::Result<()> {
         let other = get("other").trim().to_string();
         let (ssid, hidden) = if other.is_empty() { (get("ssid"), false) } else { (other, true) };
         let psk = get("psk");
+        let locked = !hidden && w.state.lock().unwrap().networks.iter().any(|n| n.ssid == ssid && n.secure);
         if ssid.is_empty() {
             setup_page(w, Some("Choose a network."))
+        } else if locked && psk.is_empty() {
+            setup_page(w, Some(&format!("Enter the password for {ssid}.")))
         } else if !psk.is_empty() && !(8..=63).contains(&psk.len()) {
             setup_page(w, Some("Wi-Fi passwords are 8 to 63 characters."))
         } else {
