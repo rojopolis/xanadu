@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const SCOPE_MODES: [&str; 4] = ["waveform", "spectrum", "xy", "vu"];
+pub const SCOPE_MODES: [&str; 5] = ["waveform", "spectrum", "xy", "vu", "chladni"];
 pub const PHOSPHORS: [(&str, &str); 4] = [("green", "40ff70"), ("amber", "ffb000"), ("white", "e6eeff"), ("blue", "4fa8ff")];
 pub const GREEN: [u8; 3] = [0x40, 0xff, 0x70]; // the scope's default phosphor (P31)
 

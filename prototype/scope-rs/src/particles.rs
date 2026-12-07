@@ -1,6 +1,5 @@
-//! Particle-detector screen savers: a bubble chamber and a cloud chamber.
+//! Particle-detector screen saver: a bubble chamber.
 
-use std::f32::consts::{PI, TAU};
 
 use crate::physics::{circle, lit_path, smooth, Lit, Rng, Sim};
 use crate::trace::{Path, Pt, Stroke};
@@ -128,114 +127,6 @@ impl Sim for Bubble {
         }
         for (s, b) in &self.tracks {
             out.push((part(s, grow), b * fade.max(0.02)));
-        }
-        lit_path(&out, size)
-    }
-}
-
-// ---------------------------------------------------------------------------- cloud chamber
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Alpha, // short, thick, straight, all the same length (one isotope, one energy)
-    Beta,  // thin and wandering, knocked about by the gas
-    Muon,  // a cosmic-ray muon: thin, straight, right across
-}
-
-struct Wisp {
-    born: f32,
-    kind: Kind,
-    line: Stroke,
-}
-
-const SOURCE: Pt = [-0.88, -0.25];
-
-/// A diffusion cloud chamber with a radioactive source at one side: alpha particles burst
-/// out of it as short, thick, equal-length tracks, beta particles leave thin wandering
-/// trails anywhere, and now and then a cosmic-ray muon streaks straight across. Each
-/// trail of droplets spreads, drifts down and evaporates within a couple of seconds.
-pub struct Cloud {
-    rng: Rng,
-    wisps: Vec<Wisp>,
-    last: f32,
-}
-
-impl Cloud {
-    pub fn new(seed: u64) -> Cloud {
-        Cloud { rng: Rng::new(seed), wisps: Vec::new(), last: 0.0 }
-    }
-
-    fn spawn(&mut self, t: f32, kind: Kind) {
-        let rng = &mut self.rng;
-        let line = match kind {
-            Kind::Alpha => {
-                let a = rng.range(-0.75, 0.75);
-                let l = 0.48 * (1.0 + 0.04 * rng.normal());
-                let s = 0.05;
-                vec![[SOURCE[0] + s * a.cos(), SOURCE[1] + s * a.sin()], [SOURCE[0] + l * a.cos(), SOURCE[1] + l * a.sin()]]
-            }
-            Kind::Beta => {
-                let mut p = [rng.range(-0.7, 0.7), rng.range(-0.7, 0.7)];
-                let mut a = rng.range(0.0, TAU);
-                let mut line = vec![p];
-                for _ in 0..(rng.range(15.0, 45.0) as usize) {
-                    a += rng.normal() * 0.3;
-                    p = [p[0] + 0.022 * a.cos(), p[1] + 0.022 * a.sin()];
-                    if !inside(p) {
-                        break;
-                    }
-                    line.push(p);
-                }
-                line
-            }
-            Kind::Muon => {
-                let (a, off) = (rng.range(-PI / 2.0 - 0.6, -PI / 2.0 + 0.6), rng.range(-0.6, 0.6));
-                let (d, n) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
-                let c = [n[0] * off, n[1] * off];
-                let half = (CHAMBER * CHAMBER - off * off).max(0.0).sqrt();
-                vec![[c[0] - d[0] * half, c[1] - d[1] * half], [c[0] + d[0] * half, c[1] + d[1] * half]]
-            }
-        };
-        self.wisps.push(Wisp { born: t, kind, line });
-    }
-}
-
-fn life(kind: Kind) -> f32 {
-    match kind {
-        Kind::Alpha => 2.2,
-        Kind::Beta => 2.6,
-        Kind::Muon => 2.0,
-    }
-}
-
-impl Sim for Cloud {
-    fn frame(&mut self, t: f32, size: f32) -> Option<Path> {
-        let dt = (t - self.last).clamp(0.0, 0.1);
-        self.last = t;
-        for (kind, rate) in [(Kind::Alpha, 2.5), (Kind::Beta, 1.3), (Kind::Muon, 0.15)] {
-            if self.rng.chance(rate * dt) {
-                self.spawn(t, kind);
-            }
-        }
-        self.wisps.retain(|w| t - w.born < life(w.kind));
-        let mut out: Vec<Lit> = vec![(circle([0.0, 0.0], CHAMBER, 120), 0.3)];
-        let s = SOURCE;
-        out.push((vec![[s[0] - 0.03, s[1] - 0.025], [s[0] + 0.02, s[1] - 0.025], [s[0] + 0.02, s[1] + 0.025], [s[0] - 0.03, s[1] + 0.025], [s[0] - 0.03, s[1] - 0.025]], 1.2));
-        for w in &self.wisps {
-            let age = t - w.born;
-            let f = (1.0 - age / life(w.kind)).max(0.0).powf(1.5) * smooth(age / 0.06);
-            let drop = 0.03 * age * age;
-            // the droplets spread as the trail ages: parallel copies drifting apart
-            let (copies, width, b) = match w.kind {
-                Kind::Alpha => (3, 0.004 + 0.012 * age, 1.5),
-                Kind::Beta => (2, 0.002 + 0.008 * age, 0.8),
-                Kind::Muon => (1, 0.0, 0.9),
-            };
-            for c in 0..copies {
-                let off = if copies == 1 { 0.0 } else { (c as f32 / (copies - 1) as f32 - 0.5) * width };
-                let line: Stroke = w.line.iter().map(|p| [p[0], p[1] + off - drop]).collect();
-                out.push((line, b * f));
-            }
         }
         lit_path(&out, size)
     }

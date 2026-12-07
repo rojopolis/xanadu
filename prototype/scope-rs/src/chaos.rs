@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
-use crate::physics::{circle, fading, lit_path, rot, Lit, Rng, Sim, Trail, V3};
+use crate::physics::{circle, dot, fading, lit_path, rot, Lit, Rng, Sim, Trail, V3};
 use crate::trace::{Path, Pt};
 
 /// One fourth-order Runge-Kutta step of `y' = f(y)`.
@@ -127,7 +127,7 @@ impl Pendulum {
 
     fn release(&mut self) {
         let (t1, t2) = (self.rng.range(1.7, 2.6) as f64 * self.rng.sign() as f64, self.rng.range(1.5, 3.0) as f64);
-        self.swings = (0..3).map(|i| ([t1 + i as f64 * 1e-3, t2, 0.0, 0.0], Trail::new(150))).collect();
+        self.swings = (0..3).map(|i| ([t1 + i as f64 * 1e-3, t2, 0.0, 0.0], Trail::new(25))).collect();
         self.started = self.model_t;
     }
 }
@@ -284,7 +284,7 @@ impl Sim for ThreeBody {
         let mut out: Vec<Lit> = Vec::new();
         for i in 0..3 {
             self.trails[i].lit(1.0, 10, &mut out);
-            out.push((circle(pos[i], 0.02 * (self.mass[i] as f32).cbrt(), 14), 2.2));
+            out.push((dot(pos[i], 0.005 * (self.mass[i] as f32).cbrt()), 4.0));
         }
         lit_path(&out, size)
     }

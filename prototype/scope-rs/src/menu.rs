@@ -102,16 +102,14 @@ fn group(label: &'static str, sims: &[(&'static str, &'static str)]) -> Item {
 fn tree() -> Vec<Item> {
     use Setting::*;
     vec![
-        sub("SCOPE", vec![set("WAVE", Mode, "waveform"), set("SPECTRUM", Mode, "spectrum"), set("X-Y", Mode, "xy"), set("VU METER", Mode, "vu")]),
+        sub("SCOPE", vec![set("WAVE", Mode, "waveform"), set("SPECTRUM", Mode, "spectrum"), set("X-Y", Mode, "xy"), set("VU METER", Mode, "vu"), set("CHLADNI", Mode, "chladni")]),
         sub("SAVER", vec![
             set("TAKE TURNS", Saver, "all"),
             set("MANDALA", Saver, "mandala"),
             set("CLOCK", Saver, "clock"),
             group("SPACE", &physics::SPACE),
             group("CHAOS", &physics::CHAOS),
-            group("WAVES", &physics::WAVES),
-            group("PARTICLES", &physics::PARTICLES),
-            group("ATOMS", &physics::ATOMS),
+            group("LAB", &physics::LAB),
             set("OFF", Saver, "none"),
             sub("WAIT", vec![set("1 MIN", Wait, "60"), set("5 MIN", Wait, "300"), set("15 MIN", Wait, "900"), set("NEVER", Wait, "never")]),
         ]),
@@ -153,6 +151,7 @@ fn value(s: Setting, cur: &Current) -> String {
             Mode::Spectrum => "spectrum",
             Mode::Xy => "xy",
             Mode::Vu => "vu",
+            Mode::Chladni => "chladni",
         }
         .into(),
         Setting::Saver => cur.prefs.saver.clone(),

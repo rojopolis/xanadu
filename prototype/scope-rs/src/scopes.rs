@@ -1,7 +1,8 @@
 //! What the two side tubes show: the waveform (time on x), the spectrum (log frequency on
 //! x, level on y, like a swept analyzer), X-Y views of the stereo pair (a goniometer on
-//! the left, a classic L/R Lissajous on the right), or a VU meter per channel (the scale
-//! printed on the glass, the needle drawn by the beam). Each mode builds a beam trace per
+//! the left, a classic L/R Lissajous on the right), a VU meter per channel (the scale
+//! printed on the glass, the needle drawn by the beam), or a Chladni plate per channel (the
+//! sand figure of the mode the music's pitch would ring). Each mode builds a beam trace per
 //! tube in screen px and has its own graticule.
 
 use std::sync::Arc;
@@ -37,6 +38,16 @@ const VU_PIN: f32 = 1.06; // the needle stops here (just past +3)
 const NEEDLE_POINTS: usize = 64;
 const XY_GAIN: f32 = 0.5; // of the waveform gain: full scale reaches the edge of the square
 const XY_ENERGY: f32 = 0.4; // the figure retraces itself many times a frame; keep it from saturating
+// Chladni: a square plate's modes ring at frequencies in proportion to n² + m², so the
+// strongest pitch picks the mode that would ring at that note, the lowest (1, 2) at 80 Hz.
+const PLATE_GRID: usize = 64;
+const PLATE_BASE: f32 = 80.0; // Hz for the lowest mode
+const PLATE_F: (f32, f32) = (60.0, 2500.0); // Hz searched for the strongest pitch
+const PLATE_PITCH_TAU: f32 = 0.12; // s to follow a change of pitch
+const PLATE_SAND_TAU: f32 = 0.15; // s for the sand to flow into a new figure
+const PLATE_LEVEL_TAU: f32 = 0.08; // s for the brightness to follow the level
+const PLATE_POINTS: usize = 2000; // points per tube (both tubes must have as many)
+const PLATE_JITTER: f32 = 2.5; // px the sand dances at full level
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -44,10 +55,11 @@ pub enum Mode {
     Spectrum,
     Xy,
     Vu,
+    Chladni,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Waveform, Mode::Spectrum, Mode::Xy, Mode::Vu];
+    pub const ALL: [Mode; 5] = [Mode::Waveform, Mode::Spectrum, Mode::Xy, Mode::Vu, Mode::Chladni];
 
     pub fn parse(s: &str) -> Option<Mode> {
         match s.trim() {
@@ -55,6 +67,7 @@ impl Mode {
             "spectrum" => Some(Mode::Spectrum),
             "xy" => Some(Mode::Xy),
             "vu" => Some(Mode::Vu),
+            "chladni" => Some(Mode::Chladni),
             _ => None,
         }
     }
@@ -79,6 +92,51 @@ pub struct Scopes {
     norm: f32,              // dB that makes a full-scale sine read 0 dB
     level: [Vec<f32>; 2],   // displayed spectrum (dB) per point, with peak decay
     needle: [(f32, f32); 2], // VU needles: deflection (0-1, +3 VU = 1) and speed
+    plates: [Plate; 2],
+}
+
+/// One tube's Chladni plate: the followed pitch and level, and the sand's field.
+struct Plate {
+    pitch: f32, // log2 Hz
+    level: f32, // 0-1
+    field: Vec<f32>,
+    seed: u32,
+}
+
+/// Plate modes (n, m, ±), lowest first.
+fn plate_modes() -> Vec<(f32, f32, f32)> {
+    let mut modes = Vec::new();
+    for n in 1..8 {
+        for m in n + 1..11 {
+            for s in [1.0, -1.0] {
+                modes.push((n as f32, m as f32, s));
+            }
+        }
+    }
+    modes.sort_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
+    modes
+}
+
+/// The mode that rings nearest a pitch (log2 Hz).
+fn plate_mode(pitch: f32) -> (f32, f32, f32) {
+    thread_local!(static MODES: Vec<(f32, f32, f32)> = plate_modes());
+    MODES.with(|modes| {
+        let k = |m: &(f32, f32, f32)| m.0 * m.0 + m.1 * m.1;
+        let want = k(&modes[0]) * 2f32.powf(pitch) / PLATE_BASE;
+        // between the two signs of a mode (same frequency), alternate by octave for variety
+        let sign = if (pitch.floor() as i32) % 2 == 0 { 1.0 } else { -1.0 };
+        *modes.iter().filter(|m| m.2 == sign).min_by(|a, b| (k(a) - want).abs().total_cmp(&(k(b) - want).abs())).unwrap()
+    })
+}
+
+fn plate_field((n, m, s): (f32, f32, f32), x: f32, y: f32) -> f32 {
+    use std::f32::consts::PI;
+    (n * PI * x).cos() * (m * PI * y).cos() + s * (m * PI * x).cos() * (n * PI * y).cos()
+}
+
+/// A tube's plate square: centre and half-side, px.
+fn plate_square(r: &Rect) -> ([f32; 2], f32) {
+    ([r[0] + r[2] * 0.5, r[1] + r[3] * 0.5], r[3] * 0.5 - MARGIN * 2.0)
 }
 
 /// A VU meter's geometry in its tube: the needle's pivot (below the tube) and scale radius.
@@ -112,7 +170,8 @@ impl Scopes {
             .collect();
         let norm = -20.0 * (window.iter().sum::<f32>() / 2.0).log10();
         let floor = vec![-DB_RANGE - 20.0; SPECTRUM_POINTS];
-        Scopes { panels, gain, intensity, fft, window, norm, level: [floor.clone(), floor], needle: [(0.0, 0.0); 2] }
+        let plate = |seed| Plate { pitch: PLATE_BASE.log2(), level: 0.0, field: vec![0.0; PLATE_GRID * PLATE_GRID], seed };
+        Scopes { panels, gain, intensity, fft, window, norm, level: [floor.clone(), floor], needle: [(0.0, 0.0); 2], plates: [plate(1), plate(2)] }
     }
 
     pub fn set_intensity(&mut self, intensity: f32) {
@@ -126,7 +185,99 @@ impl Scopes {
             Mode::Spectrum => self.spectrum(samples, dt, keep),
             Mode::Xy => self.xy(samples, keep),
             Mode::Vu => self.vu(samples, dt, keep),
+            Mode::Chladni => self.chladni(samples, dt, keep),
         }
+    }
+
+    fn chladni(&mut self, samples: &[[f32; 2]], dt: f32, keep: f32) -> Traces {
+        let n = samples.len();
+        let bin_hz = RATE as f32 / FFT_SIZE as f32;
+        let follow = |tau: f32| 1.0 - (-dt / tau).exp();
+        let mut tubes: [Vec<[f32; 2]>; 2] = Default::default();
+        let mut step = 0.0;
+        for ch in 0..2 {
+            let mut buf: Vec<Complex<f32>> = (0..FFT_SIZE)
+                .map(|i| Complex::new(samples[n - FFT_SIZE + i][ch] * self.window[i], 0.0))
+                .collect();
+            self.fft.process(&mut buf);
+            // the strongest pitch, weighted +3 dB/octave as the spectrum is
+            let (lo, hi) = ((PLATE_F.0 / bin_hz) as usize, (PLATE_F.1 / bin_hz) as usize);
+            let (peak, power) = (lo..hi)
+                .map(|b| (b, buf[b].norm_sqr() * b as f32))
+                .fold((lo, 0.0), |best, x| if x.1 > best.1 { x } else { best });
+            let recent = &samples[n - 2048..];
+            let rms = (recent.iter().map(|s| s[ch] * s[ch]).sum::<f32>() / recent.len() as f32).sqrt();
+            let plate = &mut self.plates[ch];
+            let loud = (rms * self.gain * 2.0).min(1.0);
+            plate.level += (loud - plate.level) * follow(PLATE_LEVEL_TAU);
+            if power > 0.0 && rms > 1e-3 {
+                let pitch = (peak as f32 * bin_hz).log2();
+                plate.pitch += (pitch - plate.pitch) * follow(PLATE_PITCH_TAU);
+            }
+            let mode = plate_mode(plate.pitch);
+            let cell = |i: usize| i as f32 / (PLATE_GRID - 1) as f32;
+            let flow = follow(PLATE_SAND_TAU);
+            for j in 0..PLATE_GRID {
+                for i in 0..PLATE_GRID {
+                    let v = &mut plate.field[j * PLATE_GRID + i];
+                    *v += (plate_field(mode, cell(i), cell(j)) - *v) * flow;
+                }
+            }
+            let (c, half) = plate_square(&self.panels[ch]);
+            let at = |i: f32, j: f32| -> crate::trace::Pt {
+                let k = (PLATE_GRID - 1) as f32;
+                [c[0] + (i / k * 2.0 - 1.0) * half, c[1] + (j / k * 2.0 - 1.0) * half]
+            };
+            let strokes = crate::physics::contours(&plate.field, PLATE_GRID, PLATE_GRID, 0.0, at);
+            let strokes: Vec<Vec<[f32; 2]>> = crate::physics::nearest_first(strokes.into_iter().map(|s| (s, 1.0)).collect())
+                .into_iter()
+                .map(|(s, _)| s)
+                .filter(|s| s.len() > 1)
+                .collect();
+            let length = |s: &[[f32; 2]]| s.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f32>();
+            let len: f32 = strokes.iter().map(|s| length(s)).sum();
+            if len <= 0.0 {
+                tubes[ch] = vec![c; PLATE_POINTS];
+                continue;
+            }
+            // Each line resampled evenly; the beam jumps between lines in one segment, so a
+            // jump's light is spread thin. Both tubes need PLATE_POINTS: the spare points go
+            // back over the last line.
+            let spacing = len / (PLATE_POINTS - 2 * strokes.len() - 8).max(PLATE_POINTS / 2) as f32;
+            step += spacing / 2.0;
+            let jitter = PLATE_JITTER * plate.level;
+            let mut out: Vec<[f32; 2]> = Vec::with_capacity(PLATE_POINTS);
+            for line in &strokes {
+                out.push(line[0]);
+                let mut carry = spacing;
+                for w in line.windows(2) {
+                    let d = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                    let mut u = carry;
+                    while u < d {
+                        let f = u / d;
+                        out.push([w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f]);
+                        u += spacing;
+                    }
+                    carry = u - d;
+                }
+                out.push(line[line.len() - 1]);
+            }
+            out.truncate(PLATE_POINTS);
+            let mut back = out.len();
+            while out.len() < PLATE_POINTS {
+                back = back.saturating_sub(1).max(1);
+                out.push(out[back - 1]);
+            }
+            for p in &mut out {
+                plate.seed = plate.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                p[0] += ((plate.seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * jitter;
+                plate.seed = plate.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                p[1] += ((plate.seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * jitter;
+            }
+            tubes[ch] = out;
+        }
+        let level = 0.25 + 0.75 * (self.plates[0].level + self.plates[1].level) * 0.5;
+        Traces { tubes, energy: self.intensity * step * (1.0 - keep) * level }
     }
 
     fn amp(r: &Rect) -> (f32, f32) {
@@ -393,6 +544,17 @@ pub fn overlay(mode: Mode, w: u32, h: u32, panels: &[Rect; 2], font: &Font, smal
                 let (rx, ry) = at(1.0, radius + 34.0);
                 c.label("+", small, rx.round() as i64 + 16, ry.round() as i64 - 9, true);
                 c.label("VU", font, (r[0] + r[2] * 0.5) as i64, (r[1] + r[3] * 0.62) as i64, true);
+                c.label(["L", "R"][k], font, x0 + 24, y0 + 18, false);
+            }
+            Mode::Chladni => {
+                // the plate's edge
+                let (mid, half) = plate_square(r);
+                let e = half + 6.0;
+                let (sx0, sx1, sy0, sy1) = (mid[0] - e, mid[0] + e, mid[1] - e, mid[1] + e);
+                c.line((sx0, sy0), (sx1, sy0), 150);
+                c.line((sx1, sy0), (sx1, sy1), 150);
+                c.line((sx1, sy1), (sx0, sy1), 150);
+                c.line((sx0, sy1), (sx0, sy0), 150);
                 c.label(["L", "R"][k], font, x0 + 24, y0 + 18, false);
             }
             Mode::Xy => {

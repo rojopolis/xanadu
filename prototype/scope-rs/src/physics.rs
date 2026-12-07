@@ -19,15 +19,13 @@ pub trait Sim {
 }
 
 /// (setting value, menu label) of every physics saver, grouped as on the menu.
-pub const SPACE: [(&str, &str); 5] =
-    [("blackhole", "BLACK HOLE"), ("threebody", "THREE BODIES"), ("rosette", "ORBIT"), ("galaxies", "GALAXIES"), ("pulsar", "PULSAR")];
+pub const SPACE: [(&str, &str); 4] =
+    [("blackhole", "BLACK HOLE"), ("threebody", "THREE BODIES"), ("rosette", "ORBIT"), ("galaxies", "GALAXIES")];
 pub const CHAOS: [(&str, &str); 2] = [("lorenz", "LORENZ"), ("pendulum", "PENDULUM")];
-pub const WAVES: [(&str, &str); 3] = [("chladni", "CHLADNI"), ("fields", "MAGNETS"), ("waves", "RIPPLES")];
-pub const PARTICLES: [(&str, &str); 2] = [("bubble", "BUBBLE CHAMBER"), ("cloud", "CLOUD CHAMBER")];
-pub const ATOMS: [(&str, &str); 2] = [("orbitals", "ORBITALS"), ("bohr", "BOHR ATOM")];
+pub const LAB: [(&str, &str); 3] = [("waves", "RIPPLES"), ("bubble", "BUBBLE CHAMBER"), ("orbitals", "ORBITALS")];
 
 pub fn names() -> impl Iterator<Item = &'static str> {
-    SPACE.iter().chain(&CHAOS).chain(&WAVES).chain(&PARTICLES).chain(&ATOMS).map(|s| s.0)
+    SPACE.iter().chain(&CHAOS).chain(&LAB).map(|s| s.0)
 }
 
 pub fn make(name: &str, seed: u64) -> Option<Box<dyn Sim>> {
@@ -37,16 +35,11 @@ pub fn make(name: &str, seed: u64) -> Option<Box<dyn Sim>> {
         "threebody" => Box::new(chaos::ThreeBody::new(seed)),
         "rosette" => Box::new(space::Rosette::new(seed)),
         "galaxies" => Box::new(space::Galaxies::new(seed)),
-        "pulsar" => Box::new(space::Pulsar::new(seed)),
         "lorenz" => Box::new(chaos::Lorenz::new(seed)),
         "pendulum" => Box::new(chaos::Pendulum::new(seed)),
-        "chladni" => Box::new(waves::Chladni::new(seed)),
-        "fields" => Box::new(waves::Fields::new(seed)),
         "waves" => Box::new(waves::Ripples::new(seed)),
         "bubble" => Box::new(particles::Bubble::new(seed)),
-        "cloud" => Box::new(particles::Cloud::new(seed)),
         "orbitals" => Box::new(quantum::Orbitals::new(seed)),
-        "bohr" => Box::new(quantum::Bohr::new(seed)),
         _ => return None,
     })
 }
@@ -92,6 +85,15 @@ pub type Lit = (Stroke, f32);
 
 fn dist(a: Pt, b: Pt) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// A small, very bright dot: a tiny circle traced many times over, so the beam dwells there.
+pub fn dot(c: Pt, r: f32) -> Stroke {
+    const LAPS: usize = 12;
+    (0..=LAPS * 8).map(|i| {
+        let a = TAU * i as f32 / 8.0;
+        [c[0] + r * a.cos(), c[1] + r * a.sin()]
+    }).collect()
 }
 
 /// Strokes in unit coordinates to a beam path in a box of `size` px, each sampled densely

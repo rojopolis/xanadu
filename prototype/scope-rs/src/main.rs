@@ -146,8 +146,8 @@ struct Args {
     #[arg(long)]
     idle_effect: Option<String>,
     /// screen saver while the picture is gone: mandala, clock, a physics one (blackhole,
-    /// threebody, rosette, galaxies, pulsar, lorenz, pendulum, chladni, fields, waves, bubble,
-    /// cloud, orbitals, bohr), all (taking turns each dark spell), or none (dark)
+    /// threebody, rosette, galaxies, lorenz, pendulum, waves, bubble, orbitals), all (taking
+    /// turns each dark spell), or none (dark)
     #[arg(long, default_value = "all")]
     screen_saver: String,
     /// clock screen saver: start each clock heading into a corner (to see it explode)

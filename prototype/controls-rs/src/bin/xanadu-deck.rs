@@ -250,6 +250,13 @@ fn draw_scope_mode(size: (u32, u32), fonts: &Fonts, mode: &str, c: Rgb) -> RgbIm
             (0..=n).map(|i| u(i) * 2.0 * PI).map(|t| (cx + rx * 0.8 * (3.0 * t).sin(), cy - ry * 0.95 * (2.0 * t).sin())).collect(),
             "X-Y",
         ),
+        "chladni" => {
+            // a plate's edge with a sand figure: a diamond and a ring
+            let s = ry * 0.95;
+            cv.line(&[(cx - s, cy - s), (cx + s, cy - s), (cx + s, cy + s), (cx - s, cy + s), (cx - s, cy - s)], 1.0, c);
+            cv.line(&[(cx, cy - s), (cx + s, cy), (cx, cy + s), (cx - s, cy), (cx, cy - s)], 2.0, c);
+            ((0..=n).map(|i| u(i) * 2.0 * PI).map(|t| (cx + s * 0.45 * t.cos(), cy - s * 0.45 * t.sin())).collect(), "CHLADNI")
+        }
         _ => {
             // a meter: scale arc and needle from a pivot below
             let (px, py, r) = (cx, y1 + ry * 0.4, ry * 1.5);

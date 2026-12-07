@@ -1,8 +1,7 @@
-//! Atom screen savers: hydrogen orbitals, and the classic Bohr-Rutherford atom.
+//! Atom screen saver: hydrogen orbitals.
 
-use std::f32::consts::{PI, TAU};
 
-use crate::physics::{circle, contours, fading, lit_path, rot, smooth, Lit, Rng, Sim, V3};
+use crate::physics::{circle, contours, lit_path, smooth, Lit, Sim, V3};
 use crate::trace::{Path, Pt};
 
 // ----------------------------------------------------------------------------- orbitals
@@ -80,66 +79,6 @@ impl Sim for Orbitals {
             out.extend(contours(&v, ORB_GRID, ORB_GRID, level, at).into_iter().map(|c| (c, bright)));
         }
         out.push((circle([0.0, 0.0], 0.012, 8), 2.0));
-        lit_path(&out, size)
-    }
-}
-
-// ---------------------------------------------------------------------------------- Bohr
-
-const SHELL: f32 = 0.82;
-const INCLINE: f32 = 1.3; // each orbit's tilt out of the picture (75°)
-
-/// The atom of the 1950s logos: a nucleus of protons and neutrons with electrons on
-/// tilted circular orbits, turning slowly in 3-D so the ellipses open and close. Not how
-/// atoms are, but how they were drawn.
-pub struct Bohr {
-    nucleus: Vec<V3>,
-    electrons: Vec<(f32, f32, f32)>, // orbit rotation about the view axis, phase, speed
-}
-
-impl Bohr {
-    pub fn new(seed: u64) -> Bohr {
-        let mut rng = Rng::new(seed);
-        let mut nucleus: Vec<V3> = Vec::new();
-        while nucleus.len() < 12 {
-            let p = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
-            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-            let p = [p[0] * 0.065, p[1] * 0.065, p[2] * 0.065];
-            if r <= 1.0 && nucleus.iter().all(|q| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt() > 0.042) {
-                nucleus.push(p);
-            }
-        }
-        let n = if rng.chance(0.5) { 3 } else { 4 };
-        let electrons = (0..n).map(|k| (k as f32 * PI / n as f32, rng.range(0.0, TAU), rng.range(1.8, 2.6))).collect();
-        Bohr { nucleus, electrons }
-    }
-}
-
-impl Sim for Bohr {
-    fn frame(&mut self, t: f32, size: f32) -> Option<Path> {
-        let (yaw, pitch) = (t * 0.12, 0.3 * (t * 0.07).sin());
-        let see = |p: V3| -> Pt {
-            let q = rot(p, yaw, pitch);
-            [q[0], q[1]]
-        };
-        // a point at angle a on the orbit turned `spin` about the view axis
-        let orbit = |spin: f32, a: f32| -> V3 {
-            let (x, y, z) = (SHELL * a.cos(), SHELL * a.sin() * INCLINE.cos(), SHELL * a.sin() * INCLINE.sin());
-            [x * spin.cos() - y * spin.sin(), x * spin.sin() + y * spin.cos(), z]
-        };
-        let mut out: Vec<Lit> = Vec::new();
-        for &(spin, phase, speed) in &self.electrons {
-            out.push(((0..=96).map(|i| see(orbit(spin, i as f32 * TAU / 96.0))).collect(), 0.45));
-            let a = phase + speed * t;
-            let tail: Vec<Pt> = (0..=24).map(|i| see(orbit(spin, a - 1.0 + i as f32 / 24.0))).collect();
-            fading(&tail, 1.6, 6, &mut out);
-            out.push((circle(see(orbit(spin, a)), 0.025, 12), 2.5));
-        }
-        // the nucleus, jiggling a little
-        for (i, p) in self.nucleus.iter().enumerate() {
-            let j = 0.004 * (t * 7.0 + i as f32 * 2.3).sin();
-            out.push((circle(see([p[0] + j, p[1] - j, p[2]]), 0.026, 12), 1.0));
-        }
         lit_path(&out, size)
     }
 }
