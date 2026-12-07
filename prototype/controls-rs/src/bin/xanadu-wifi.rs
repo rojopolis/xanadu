@@ -41,6 +41,8 @@ const BOOT_GRACE: Duration = Duration::from_secs(45); // for Ethernet or a saved
 const RETRY: Duration = Duration::from_secs(180); // look for saved networks this often from the hotspot
 const BUSY: Duration = Duration::from_secs(300); // ...unless someone used the setup page this recently
 const MANUAL: Duration = Duration::from_secs(900); // a hotspot opened from the menu closes after this, unused
+const REFUSED_RETRIES: usize = 3; // a join the router refuses is tried this many more times
+const REFUSED: &str = "ROUTER REFUSED IT";
 const PASSWORD_CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789"; // nothing to misread on the tube
 
 #[derive(Clone)]
@@ -226,17 +228,11 @@ impl Wifi {
             let _ = nmcli(&["dev", "wifi", "rescan", "ifname", IFACE]);
             thread::sleep(Duration::from_secs(4));
             forget(ssid); // replaced, with the new password
-            let mut args = vec!["--wait", "45", "dev", "wifi", "connect", ssid, "ifname", IFACE];
-            if !psk.is_empty() {
-                args.extend(["password", psk]);
-            }
-            if hidden {
-                args.extend(["hidden", "yes"]);
-            }
-            nmcli(&args).map_err(|e| {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            connect(ssid, psk, hidden, since).map_err(|e| {
                 eprintln!("xanadu-wifi: joining {ssid}: {e}");
                 forget(ssid);
-                reason(&e).to_string()
+                reason(&supplicant_log(since)).to_string()
             })
         };
         drop(radio);
@@ -288,13 +284,49 @@ impl Wifi {
 }
 
 /// A short reason a join failed, for the tube and the setup page.
-fn reason(e: &str) -> &'static str {
-    if e.contains("Secrets were required") || e.contains("password") || e.contains("802-11-wireless-security") {
+/// Join a network. Mesh routers (an Orbi, here) sometimes turn the Pi away for half a minute
+/// or so (association rejected, status 16), and NetworkManager gives up after two refusals
+/// as though the password were missing; so while it's the router refusing, not the password
+/// failing, try the profile again.
+fn connect(ssid: &str, psk: &str, hidden: bool, since: u64) -> Result<String, String> {
+    let mut args = vec!["--wait", "45", "dev", "wifi", "connect", ssid, "ifname", IFACE];
+    if !psk.is_empty() {
+        args.extend(["password", psk]);
+    }
+    if hidden {
+        args.extend(["hidden", "yes"]);
+    }
+    let mut result = nmcli(&args);
+    for _ in 0..REFUSED_RETRIES {
+        if result.is_ok() || reason(&supplicant_log(since)) != REFUSED {
+            break;
+        }
+        eprintln!("xanadu-wifi: {ssid} refused us; trying again");
+        thread::sleep(Duration::from_secs(10));
+        result = nmcli(&["--wait", "45", "con", "up", "id", ssid]);
+    }
+    result
+}
+
+/// What wpa_supplicant said since a join started. NetworkManager's own error says "secrets
+/// were required" for a wrong password and a refused association alike.
+fn supplicant_log(since: u64) -> String {
+    Command::new("journalctl")
+        .args(["-u", "wpa_supplicant", "-o", "cat", "--no-pager", "--since", &format!("@{since}")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn reason(log: &str) -> &'static str {
+    if log.contains("WRONG_KEY") || log.contains("4-Way Handshake failed") {
         "WRONG PASSWORD?"
-    } else if e.contains("No network with SSID") {
-        "NOT FOUND"
-    } else {
+    } else if log.contains("ASSOC-REJECT") || log.contains("AUTH-REJECT") {
+        REFUSED
+    } else if log.contains("Trying to associate") {
         "NO CONNECTION"
+    } else {
+        "NOT FOUND"
     }
 }
 
@@ -564,7 +596,7 @@ fn setup_page(w: &Wifi, note: Option<&str>) -> String {
 fn joining_page(ssid: &str) -> String {
     format!(
         "{HEAD}<p>Joining <b>{}</b>…</p>\n<p>This setup network will close and your phone will go back to its usual Wi-Fi.</p>\n\
-         <p>Watch Xanadu's screen. If it can't join, the setup network comes back within a minute with the reason: join it again to retry.</p>\n\
+         <p>Watch Xanadu's screen. If it can't join, the setup network comes back within two minutes with the reason: join it again to retry.</p>\n\
          </main></body></html>\n",
         html(ssid)
     )
@@ -661,5 +693,16 @@ mod tests {
         let f = parse_form("ssid=My+Net%21&psk=p%40ss%26word&other=");
         assert_eq!(f, [("ssid".into(), "My Net!".into()), ("psk".into(), "p@ss&word".into()), ("other".into(), String::new())]);
         assert_eq!(url_decode("%e2%9c%93%"), "✓%");
+    }
+
+    #[test]
+    fn reasons() {
+        let refused = "wlan0: Trying to associate with 08:36:c9:e9:46:f6 (SSID='homer' freq=5240 MHz)\n\
+                       wlan0: CTRL-EVENT-ASSOC-REJECT bssid=00:00:00:00:00:00 status_code=16";
+        assert_eq!(reason(refused), REFUSED);
+        let wrong = "wlan0: WPA: 4-Way Handshake failed - pre-shared key may be incorrect\n\
+                     wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"homer\" auth_failures=1 duration=10 reason=WRONG_KEY";
+        assert_eq!(reason(&format!("{refused}\n{wrong}")), "WRONG PASSWORD?");
+        assert_eq!(reason(""), "NOT FOUND");
     }
 }
