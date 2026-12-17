@@ -4,6 +4,11 @@ After=pipewire.service
 Wants=pipewire.service
 
 [Service]
+# shairport-sync decides once, at startup, whether it's an AirPlay 2 receiver: without nqptp's
+# shared memory it comes up as a classic AirPlay one, a different device to a Mac or phone
+# that remembers the other. nqptp is a system service that waits for the network, so wait for
+# it here (a start that times out is tried again).
+ExecStartPre=/bin/sh -c 'until [ -e /dev/shm/nqptp ]; do sleep 1; done'
 ExecStart=/usr/local/bin/shairport-sync -c /opt/xanadu/app/shairport-sync.conf
 Restart=on-failure
 RestartSec=2
