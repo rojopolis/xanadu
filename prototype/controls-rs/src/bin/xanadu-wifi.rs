@@ -9,6 +9,11 @@
 //! around and takes a password. The hotspot closes when Ethernet comes up, and while it's
 //! open it steps aside every few minutes to look for a saved network that may be back.
 //!
+//! A network that was working and drops gets a minute to come back before the hotspot opens,
+//! and is rejoined with its saved password meanwhile: a mesh router that steers the Pi to a
+//! node which then turns it away looks, to NetworkManager, like a missing password, and it
+//! stops trying by itself.
+//!
 //! Status, for the scope: /run/xanadu-wifi/state.json
 //!     {"state": "starting" | "online" | "offline" | "hotspot" | "connecting",
 //!      "ethernet": bool, "wifi": the network joined, "ssid"/"password": the hotspot's,
@@ -38,6 +43,8 @@ const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 1);
 const STATE: &str = "/run/xanadu-wifi/state.json";
 const SOCKET: &str = "/run/xanadu-wifi/control.sock";
 const BOOT_GRACE: Duration = Duration::from_secs(45); // for Ethernet or a saved network to connect
+const LOST_GRACE: Duration = Duration::from_secs(60); // for a network that was working to come back, before the hotspot
+const LOST_SETTLE: Duration = Duration::from_secs(10); // ...the first of it left to NetworkManager's own roaming
 const RETRY: Duration = Duration::from_secs(180); // look for saved networks this often from the hotspot
 const BUSY: Duration = Duration::from_secs(300); // ...unless someone used the setup page this recently
 const MANUAL: Duration = Duration::from_secs(900); // a hotspot opened from the menu closes after this, unused
@@ -139,6 +146,12 @@ fn online() -> bool {
     eth || wifi.is_some()
 }
 
+/// Whether NetworkManager is in the middle of joining a network itself.
+fn connecting() -> bool {
+    let text = nmcli(&["-t", "-f", "DEVICE,STATE", "dev"]).unwrap_or_default();
+    text.lines().map(fields).any(|f| f.len() >= 2 && f[0] == IFACE && f[1].starts_with("connecting"))
+}
+
 /// Saved Wi-Fi connections: (name, UUID).
 fn saved() -> Vec<(String, String)> {
     nmcli(&["-t", "-f", "NAME,UUID,TYPE", "con", "show"])
@@ -148,6 +161,31 @@ fn saved() -> Vec<(String, String)> {
         .filter(|f| f.len() >= 3 && f[2] == "802-11-wireless" && f[0] != HOTSPOT)
         .map(|f| (f[0].clone(), f[1].clone()))
         .collect()
+}
+
+/// Bring up a saved network that's in range, with the password it was saved with, and name
+/// it. NetworkManager won't by itself once a join has failed "for want of a password", which
+/// is how a router's refusal or a failed roam ends. The caller holds the radio.
+fn rejoin(nets: &[Net]) -> Option<String> {
+    saved()
+        .into_iter()
+        .find(|(name, uuid)| nets.iter().any(|n| n.ssid == *name) && nmcli(&["--wait", "30", "con", "up", "uuid", uuid]).is_ok())
+        .map(|(name, _)| name)
+}
+
+/// A saved network's profile, file and contents, to put back if joining it afresh fails.
+fn keep(name: &str) -> Option<(String, Vec<u8>)> {
+    let text = nmcli(&["-t", "-f", "NAME,TYPE,FILENAME", "con", "show"]).unwrap_or_default();
+    let f = text.lines().map(fields).find(|f| f.len() >= 3 && f[0] == name && f[1] == "802-11-wireless")?;
+    Some((f[2].clone(), std::fs::read(&f[2]).ok()?))
+}
+
+fn restore((path, profile): &(String, Vec<u8>)) {
+    let written = std::fs::write(path, profile).and_then(|_| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)));
+    match written.map_err(|e| e.to_string()).and_then(|_| nmcli(&["con", "load", path])) {
+        Ok(_) => eprintln!("xanadu-wifi: kept the saved network as it was"),
+        Err(e) => eprintln!("xanadu-wifi: {path}: {e}"),
+    }
 }
 
 fn forget(name: &str) {
@@ -227,11 +265,15 @@ impl Wifi {
         } else {
             let _ = nmcli(&["dev", "wifi", "rescan", "ifname", IFACE]);
             thread::sleep(Duration::from_secs(4));
+            let kept = keep(ssid); // it worked once: a join that fails now needn't mean its password is wrong
             forget(ssid); // replaced, with the new password
             let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             connect(ssid, psk, hidden, since).map_err(|e| {
                 eprintln!("xanadu-wifi: joining {ssid}: {e}");
                 forget(ssid);
+                if let Some(kept) = &kept {
+                    restore(kept);
+                }
                 reason(&supplicant_log(since)).to_string()
             })
         };
@@ -618,10 +660,21 @@ fn main() {
     }
     let boot = Instant::now();
     let mut last_retry = Instant::now();
+    let mut was_up = false;
+    let mut lost: Option<Instant> = None; // when a link that was working went away
     loop {
         thread::sleep(Duration::from_secs(2));
         let (eth, wifi) = links();
         let up = eth || wifi.is_some();
+        if up {
+            was_up = true;
+            lost = None;
+        } else if w.hotspot_up() {
+            lost = None; // counted from when it closes
+        } else if was_up && lost.is_none() {
+            eprintln!("xanadu-wifi: lost the network");
+            lost = Some(Instant::now());
+        }
         let (started, hotspot, joining, busy) = {
             let mut s = w.state.lock().unwrap();
             if !s.started && (up || boot.elapsed() > BOOT_GRACE) {
@@ -634,12 +687,22 @@ fn main() {
             continue;
         }
         match hotspot {
-            None if !up => {
-                if let Err(e) = w.open(false) {
-                    eprintln!("xanadu-wifi: hotspot: {e}");
+            None if !up => match lost.filter(|t| t.elapsed() < LOST_GRACE && !saved().is_empty()) {
+                Some(t) => {
+                    if t.elapsed() > LOST_SETTLE && !connecting() {
+                        let _radio = w.radio.lock().unwrap();
+                        if let Some(name) = rejoin(&scan()) {
+                            eprintln!("xanadu-wifi: back on {name}");
+                        }
+                    }
                 }
-                last_retry = Instant::now();
-            }
+                None => {
+                    if let Err(e) = w.open(false) {
+                        eprintln!("xanadu-wifi: hotspot: {e}");
+                    }
+                    last_retry = Instant::now();
+                }
+            },
             Some((false, _)) if eth => {
                 // Ethernet plugged in: no need for setup
                 let _radio = w.radio.lock().unwrap();
@@ -656,11 +719,8 @@ fn main() {
                 w.close();
                 thread::sleep(Duration::from_secs(2));
                 let nets = scan();
-                for (name, uuid) in saved() {
-                    if nets.iter().any(|n| n.ssid == name) && nmcli(&["--wait", "30", "con", "up", "uuid", &uuid]).is_ok() {
-                        eprintln!("xanadu-wifi: back on {name}");
-                        break;
-                    }
+                if let Some(name) = rejoin(&nets) {
+                    eprintln!("xanadu-wifi: back on {name}");
                 }
                 if !nets.is_empty() {
                     w.state.lock().unwrap().networks = nets;
