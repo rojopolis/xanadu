@@ -21,9 +21,15 @@ if [ "$trying" = 0 ]; then
 	exit 0
 fi
 
+# One unit at a time: `systemctl is-active a b` succeeds if either is active, and 0.1.14 was
+# committed with xanadu-airplay stuck starting.
 healthy() {
-	systemctl is-active -q nqptp avahi-daemon bluetooth &&
-	systemctl --user -M xanadu@ is-active -q pipewire wireplumber xanadu-airplay
+	for u in nqptp avahi-daemon bluetooth; do
+		systemctl is-active -q "$u" || return 1
+	done
+	for u in pipewire wireplumber xanadu-airplay; do
+		systemctl --user -M xanadu@ is-active -q "$u" || return 1
+	done
 }
 for _ in $(seq 36); do                  # up to 3 minutes
 	if healthy; then
